@@ -101,8 +101,9 @@ Entry is `svc #0`; the kernel returns with `eret`.
 
 `SYS_MMAP` failure is atomic for page-table edits and frame ownership: a failed
 multi-page request restores its original PTEs and releases every newly allocated
-data/table frame. Exhaustion returns `-Again`; a mapping collision or failed
-postcondition returns `-Fault`. Existing pages are preserved. The bounded undo
+data/table frame. Data-frame exhaustion returns `-Again`; a failed page-table
+allocation, mapping collision or failed postcondition returns `-Fault`, preserving
+the existing error classes. Existing pages are preserved. The bounded undo
 journal covers the current 16-page maximum; no ABI numbers or layouts change.
 This is allocation rollback, not `munmap`, demand paging or address-space reaping.
 
