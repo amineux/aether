@@ -99,6 +99,13 @@ Entry is `svc #0`; the kernel returns with `eret`.
 | 14 | `ep_close(src_cptr, flags, reserved)` | Requires Endpoint+GRANT and endpoint ownership. Deletes the source and descendants across boot cap spaces and closes the fabric object. Trailing args must be 0. Returns 0, `-Inval` for reserved args, `-NoCap` for refused authority. All blocked receives on the closed object return `-NoCap`. Additive; 0–13 unchanged. |
 | 15 | `thread_exit(status, flags, reserved)` | Shared-root user-thread retirement. Trailing args must be 0. Success never resumes the caller. `-Inval` for reserved args; `-Again` unless a live sibling shares the root and a ready successor exists. TID/kernel stack quarantined; shared objects retained. Status is diagnostic only, without a join API. Additive; 0–14 unchanged. |
 
+`SYS_MMAP` failure is atomic for page-table edits and frame ownership: a failed
+multi-page request restores its original PTEs and releases every newly allocated
+data/table frame. Exhaustion returns `-Again`; a mapping collision or failed
+postcondition returns `-Fault`. Existing pages are preserved. The bounded undo
+journal covers the current 16-page maximum; no ABI numbers or layouts change.
+This is allocation rollback, not `munmap`, demand paging or address-space reaping.
+
 `SYS_CAP_GRANT` is a bounded endpoint-copy operation between the current boot
 spaces. The full-width target TID is checked for a live user thread and resolved
 to its trusted scheduler root; no root or tenant is supplied by userspace.

@@ -420,3 +420,26 @@ or instruction alignment, validate future stack growth, or replace fault handlin
 Host tests exercise the actual shared gate and short-circuit behavior. Every
 QEMU boot gate requires repeated foreign-window refusals followed by successful
 shared-root clones, demonstrating that refused requests preserve TID capacity.
+
+### Anonymous mapping failure rollback
+
+The IRQ-masked `SYS_MMAP` transaction journals each changed leaf/parent PTE and
+every new data/table frame. A refusal restores writes in reverse order, invalidates
+the target translations, then returns the frames. On x86 without PCID the user
+root is inactive during updates and its next CR3 load flushes translations; PCID
+roots are explicitly invalidated. RISC-V/AArch64 use their existing full TLB
+barriers. APs remain kernel-only, so this is not a multi-CPU user TLB shootdown.
+
+The journal is allocation-free and bounded for the 16-page grow-window maximum.
+Capacity exhaustion refuses before an unrecorded allocation/write. Postconditions
+check every new page for USER+RW, a 4 KiB leaf, and no kernel-root USER mapping
+before commit. Successful pages retain their frames; syscall 5 still unpins DMA
+rather than freeing these CPU mappings.
+
+Host regressions cover reverse restoration, invalidation-before-free ordering,
+allocation/write limits, allocation failure and ownership transfer on commit.
+All seven QEMU gates require a real boot-time selfcheck that injects a second-data-
+frame allocation failure after a mapped prefix and collides with a pre-existing
+leaf. Each failure must preserve both page-table observations and allocator usage;
+the collision fixture is rolled back as well before userspace starts. This is
+software/QEMU evidence, not hardware isolation or general address-space teardown.

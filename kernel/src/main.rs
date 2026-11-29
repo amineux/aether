@@ -16,6 +16,7 @@ mod endpoint_close;
 mod init;
 mod ipc_delivery;
 mod mm;
+mod page_transaction;
 #[cfg(target_arch = "x86_64")]
 mod smp_smoke;
 mod sync;
@@ -130,6 +131,11 @@ pub extern "C" fn kmain() -> ! {
                 arch::idle();
             }
             crate::mm::paging::prove_aspace(init.cr3, probe_cr3);
+            if !crate::mm::paging::mmap_rollback_selfcheck(init.cr3) {
+                write_str("[mm] mmap rollback selfcheck failed\r\n");
+                arch::exit_qemu(false);
+                arch::idle();
+            }
             world::bind_init_caps(init.cr3);
             #[cfg(target_arch = "x86_64")]
             if let Some(p) = probe.as_ref() {
