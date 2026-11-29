@@ -37,6 +37,8 @@ use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 #[cfg(target_arch = "aarch64")]
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
+use crate::page_transaction::PageTransaction;
+
 #[cfg(target_arch = "x86_64")]
 use aether_core::aspace::{CR4_SMAP, CR4_SMEP};
 use aether_core::types::PhysAddr;
@@ -666,7 +668,7 @@ fn map_cow_4k(root: u64, va: u64, phys: u64) -> bool {
 /// Map one USER + present + RW 4 KiB anonymous page at `va` in `root`.
 /// KPTI: user CR3 only. Does not touch the kernel identity map.
 #[cfg(target_arch = "x86_64")]
-fn map_anon_4k(root: u64, va: u64, phys: u64) -> bool {
+fn map_anon_4k(root: u64, va: u64, phys: u64, tx: &mut PageTransaction) -> bool {
     let root = root & !0xFFF;
     let i3 = ((va >> 30) & 0x1FF) as usize;
     let i2 = ((va >> 21) & 0x1FF) as usize;
@@ -678,13 +680,17 @@ fn map_anon_4k(root: u64, va: u64, phys: u64) -> bool {
     if pml4e & P == 0 {
         return false;
     }
-    write64(root, pml4e | US);
+    if !tx.write(root, pml4e | US, read64, write64) {
+        return false;
+    }
     let pdpt = pml4e & 0x000F_FFFF_FFFF_F000;
     let pdpte = read64(pdpt);
     if pdpte & P == 0 || pdpte & PS != 0 {
         return false;
     }
-    write64(pdpt, pdpte | US);
+    if !tx.write(pdpt, pdpte | US, read64, write64) {
+        return false;
+    }
     let pd = pdpte & 0x000F_FFFF_FFFF_F000;
     let pde = read64(pd + i2 as u64 * 8);
     let pt = if pde & P != 0 && pde & PS == 0 {
@@ -692,18 +698,27 @@ fn map_anon_4k(root: u64, va: u64, phys: u64) -> bool {
     } else if pde & P != 0 && pde & PS != 0 {
         return false;
     } else {
-        let Some(pt) = alloc_zeroed_page() else {
+        let Some(pt) = tx.allocate(alloc_zeroed_page) else {
             return false;
         };
-        write64(pd + i2 as u64 * 8, (pt & !0xFFF) | P | RW | US);
+        if !tx.write(
+            pd + i2 as u64 * 8,
+            (pt & !0xFFF) | P | RW | US,
+            read64,
+            write64,
+        ) {
+            return false;
+        }
         pt
     };
     let slot = pt + i1 as u64 * 8;
     if read64(slot) & P != 0 {
         return false;
     }
-    write64(slot, (phys & !0xFFF) | P | RW | US);
-    invalidate_aspace(root);
+    if !tx.write(slot, (phys & !0xFFF) | P | RW | US, read64, write64) {
+        return false;
+    }
+    flush_anon_root(root);
     true
 }
 
@@ -1521,7 +1536,7 @@ pub fn clone_user_aspace(user_lo: u64, user_hi: u64, unmap: &[u64]) -> Option<u6
 
 /// Map one U+RW 4 KiB anonymous page. Splits a 2 MiB leaf if needed.
 #[cfg(target_arch = "riscv64")]
-fn map_anon_4k(root: u64, va: u64, phys: u64) -> bool {
+fn map_anon_4k(root: u64, va: u64, phys: u64, tx: &mut PageTransaction) -> bool {
     let root = root & !0xFFF;
     let i2 = ((va >> 30) & 0x1FF) as usize;
     let i1 = ((va >> 21) & 0x1FF) as usize;
@@ -1537,23 +1552,32 @@ fn map_anon_4k(root: u64, va: u64, phys: u64) -> bool {
     } else if pte1 & PTE_V != 0 && pte1 & PTE_U != 0 {
         return false;
     } else {
-        let Some(l0) = alloc_zeroed_page() else {
+        let Some(l0) = tx.allocate(alloc_zeroed_page) else {
             return false;
         };
-        write64(l1 + i1 as u64 * 8, ((l0 >> 12) << 10) | PTE_V);
+        if !tx.write(
+            l1 + i1 as u64 * 8,
+            ((l0 >> 12) << 10) | PTE_V,
+            read64,
+            write64,
+        ) {
+            return false;
+        }
         l0
     };
     let slot = l0 + i0 as u64 * 8;
     if read64(slot) & PTE_V != 0 {
         return false;
     }
-    write64(
+    if !tx.write(
         slot,
         (phys >> 2) | PTE_V | PTE_R | PTE_W | PTE_U | PTE_A | PTE_D,
-    );
-    unsafe {
-        core::arch::asm!("sfence.vma", options(nostack));
+        read64,
+        write64,
+    ) {
+        return false;
     }
+    flush_anon_root(root);
     true
 }
 
@@ -1898,7 +1922,7 @@ pub fn clone_user_aspace(user_lo: u64, user_hi: u64, unmap: &[u64]) -> Option<u6
 
 /// Map one EL0+RW 4 KiB anonymous page. Splits a 2 MiB block if needed.
 #[cfg(target_arch = "aarch64")]
-fn map_anon_4k(root: u64, va: u64, phys: u64) -> bool {
+fn map_anon_4k(root: u64, va: u64, phys: u64, tx: &mut PageTransaction) -> bool {
     let root = root & 0x0000_FFFF_FFFF_F000;
     let i1 = ((va >> 30) & 0x1FF) as usize;
     let i2 = ((va >> 21) & 0x1FF) as usize;
@@ -1914,17 +1938,24 @@ fn map_anon_4k(root: u64, va: u64, phys: u64) -> bool {
     } else if pte2 & PTE_VALID != 0 && is_el0(pte2) {
         return false;
     } else {
-        let Some(l3) = alloc_zeroed_page() else {
+        let Some(l3) = tx.allocate(alloc_zeroed_page) else {
             return false;
         };
-        write64(l2 + i2 as u64 * 8, (l3 & 0x0000_FFFF_FFFF_F000) | PTE_VALID | PTE_TABLE);
+        if !tx.write(
+            l2 + i2 as u64 * 8,
+            (l3 & 0x0000_FFFF_FFFF_F000) | PTE_VALID | PTE_TABLE,
+            read64,
+            write64,
+        ) {
+            return false;
+        }
         l3
     };
     let slot = l3 + i3 as u64 * 8;
     if read64(slot) & PTE_VALID != 0 {
         return false;
     }
-    write64(
+    if !tx.write(
         slot,
         PTE_VALID
             | PTE_TABLE
@@ -1934,16 +1965,12 @@ fn map_anon_4k(root: u64, va: u64, phys: u64) -> bool {
             | PTE_AP_EL0
             | PTE_PXN
             | (phys & !0xFFF),
-    );
-    unsafe {
-        core::arch::asm!(
-            "dsb sy",
-            "tlbi vmalle1",
-            "dsb sy",
-            "isb",
-            options(nostack)
-        );
+        read64,
+        write64,
+    ) {
+        return false;
     }
+    flush_anon_root(root);
     true
 }
 
@@ -2029,46 +2056,136 @@ pub fn prove_aspace(init_root: u64, _probe: Option<u64>) -> bool {
     ok
 }
 
-/// Allocate frames and map `[va, va+len)` USER+RW in `root`.
-/// SoftNPU / kernel CR3 are not rewritten. Soft SMMU is unchanged.
-#[cfg(any(target_arch = "x86_64", target_arch = "riscv64", target_arch = "aarch64"))]
-pub fn map_anon_pages(root: u64, va: u64, len: u64) -> Result<u64, SysError> {
-    if va & 0xFFF != 0 || len & 0xFFF != 0 || len == 0 {
+/// Flush the modified user root. With x86 PCID disabled the target root is
+/// inactive during syscall/boot updates and the next CR3 load flushes it; APs
+/// never run userspace. PCID roots are explicitly invalidated before reuse.
+fn flush_anon_root(root: u64) {
+    #[cfg(target_arch = "x86_64")]
+    invalidate_aspace(root);
+    #[cfg(target_arch = "riscv64")]
+    unsafe {
+        core::arch::asm!("sfence.vma", options(nostack));
+    }
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        core::arch::asm!("dsb sy", "tlbi vmalle1", "dsb sy", "isb", options(nostack));
+    }
+    let _ = root;
+}
+
+fn anon_walk(root: u64, va: u64) -> Option<Walk> {
+    unsafe { walk_in(root, va) }
+}
+
+fn rollback_anon(tx: &mut PageTransaction, root: u64) {
+    tx.rollback(
+        write64,
+        || flush_anon_root(root),
+        |pa| frame::free(PhysAddr(pa)),
+    );
+}
+
+/// IRQ-masked transaction; injected data allocation also exercises real
+/// frame exhaustion without exhausting the boot allocator in the selfcheck.
+fn map_anon_transaction(
+    root: u64,
+    va: u64,
+    len: u64,
+    mut allocate_data: impl FnMut() -> Option<u64>,
+) -> Result<u64, SysError> {
+    use crate::page_transaction::MAX_PAGES;
+    if va & 0xFFF != 0
+        || len & 0xFFF != 0
+        || len == 0
+        || len > MAX_PAGES as u64 * 0x1000
+        || va.checked_add(len).is_none()
+    {
         return Err(SysError::Inval);
     }
     let ie = crate::arch::irq::save_disable();
-    let mut off = 0u64;
-    while off < len {
-        let Some(pa) = alloc_zeroed_page() else {
-            crate::arch::irq::restore(ie);
-            return Err(SysError::Again);
-        };
-        if !map_anon_4k(root, va + off, pa) {
-            frame::free(PhysAddr(pa));
-            crate::arch::irq::restore(ie);
-            return Err(SysError::Fault);
+    let mut tx = PageTransaction::new();
+    let result = (|| {
+        let mut off = 0;
+        while off < len {
+            let pa = tx.allocate(&mut allocate_data).ok_or(SysError::Again)?;
+            if !map_anon_4k(root, va + off, pa, &mut tx) {
+                return Err(SysError::Fault);
+            }
+            off += 0x1000;
         }
-        off += 0x1000;
+        for off in (0..len).step_by(0x1000) {
+            let w = anon_walk(root, va + off).ok_or(SysError::Fault)?;
+            if !w.user || !w.writable || w.huge_2m || user_mapped(kernel_cr3(), va + off) {
+                return Err(SysError::Fault);
+            }
+        }
+        Ok(va)
+    })();
+    if result.is_ok() {
+        tx.commit();
+    } else {
+        rollback_anon(&mut tx, root);
     }
     crate::arch::irq::restore(ie);
-    let w = unsafe { walk_in(root, va) };
-    let user_ok = w
-        .as_ref()
-        .map(|w| w.user && w.writable && !w.huge_2m)
-        .unwrap_or(false);
-    let k = kernel_cr3();
-    let k_ok = !user_mapped(k, va);
-    write_str("[mm] mmap grow va=");
-    write_hex(va);
-    write_str(" pages=");
-    write_u64(len / 0x1000);
-    if user_ok && k_ok {
+    result
+}
+
+/// Allocate anonymous USER+RW pages, restoring all edited PTEs and releasing
+/// all new data/table frames on failure. Soft SMMU is unchanged.
+pub fn map_anon_pages(root: u64, va: u64, len: u64) -> Result<u64, SysError> {
+    let result = map_anon_transaction(root, va, len, alloc_zeroed_page);
+    if result.is_ok() {
+        write_str("[mm] mmap grow va=");
+        write_hex(va);
+        write_str(" pages=");
+        write_u64(len / 0x1000);
         write_str(" user (anon RW; kernel CR3 no USER; not POSIX)");
         console::nl();
-        Ok(va)
-    } else {
-        write_str(" FAIL");
-        console::nl();
-        Err(SysError::Fault)
     }
+    result
+}
+
+/// Before user entry, exercise real PTE/frame rollback on allocation failure
+/// after a mapped prefix and on a collision with a pre-existing leaf.
+pub fn mmap_rollback_selfcheck(root: u64) -> bool {
+    #[cfg(target_arch = "x86_64")]
+    let va = aether_core::sysnr::USER_MMAP_BASE;
+    #[cfg(target_arch = "riscv64")]
+    let va = aether_core::sysnr::USER_RV_MMAP_BASE;
+    #[cfg(target_arch = "aarch64")]
+    let va = aether_core::sysnr::USER_AA_MMAP_BASE;
+    let snapshot = |addr| anon_walk(root, addr).map(|w| (w.phys.0, w.user, w.writable, w.huge_2m));
+    let ie = crate::arch::irq::save_disable();
+    let original = (snapshot(va), snapshot(va + 0x1000), frame::used());
+    let mut allocated = 0;
+    let exhausted = map_anon_transaction(root, va, 0x2000, || {
+        allocated += 1;
+        if allocated == 2 {
+            None
+        } else {
+            alloc_zeroed_page()
+        }
+    });
+    let mut ok = matches!(exhausted, Err(SysError::Again))
+        && (snapshot(va), snapshot(va + 0x1000), frame::used()) == original;
+    let mut fixture = PageTransaction::new();
+    if let Some(pa) = fixture.allocate(alloc_zeroed_page) {
+        if map_anon_4k(root, va + 0x1000, pa, &mut fixture) {
+            let before = (snapshot(va), snapshot(va + 0x1000), frame::used());
+            let collision = map_anon_transaction(root, va, 0x2000, alloc_zeroed_page);
+            ok &= matches!(collision, Err(SysError::Fault))
+                && (snapshot(va), snapshot(va + 0x1000), frame::used()) == before;
+        } else {
+            ok = false;
+        }
+    } else {
+        ok = false;
+    }
+    rollback_anon(&mut fixture, root);
+    ok &= (snapshot(va), snapshot(va + 0x1000), frame::used()) == original;
+    crate::arch::irq::restore(ie);
+    if ok {
+        write_str("[mm] mmap rollback preserves mappings and frame count\r\n");
+    }
+    ok
 }
