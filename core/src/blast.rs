@@ -226,4 +226,187 @@ mod tests {
         // Each passing axis emits exactly one event.
         assert_eq!(first.events, 4);
     }
+
+    /// Tenant A/B arenas and Memory caps exactly as `run_blast_demo` builds them.
+    fn two_tenant_memory() -> (
+        CapTable,
+        CapTable,
+        crate::arena::Arena,
+        crate::arena::Arena,
+        crate::caps::CPtr,
+        crate::caps::CPtr,
+    ) {
+        let (ta, tb) = (TenantId(1), TenantId(2));
+        let mut arenas = ArenaAllocator::new(&[
+            (BankId(0), PhysAddr(0x0100_0000), 8 * 1024 * 1024),
+            (BankId(1), PhysAddr(0x0180_0000), 8 * 1024 * 1024),
+        ])
+        .unwrap();
+        let a = arenas
+            .alloc(
+                ArenaRequest::tensor(64 * 1024, Some(BankId(0)))
+                    .in_space(MemorySpace::TileSram)
+                    .for_tenant(ta),
+            )
+            .unwrap();
+        let b = arenas
+            .alloc(
+                ArenaRequest::tensor(64 * 1024, Some(BankId(1)))
+                    .in_space(MemorySpace::TileSram)
+                    .for_tenant(tb),
+            )
+            .unwrap();
+        let mut caps_a = CapTable::new(ta);
+        let mut caps_b = CapTable::new(tb);
+        let mem_a = caps_a
+            .mint(Capability::new(
+                CapKind::Memory,
+                CapRights::MEM_FULL,
+                a.id.0,
+                ta,
+            ))
+            .unwrap();
+        let mem_b = caps_b
+            .mint(Capability::new(
+                CapKind::Memory,
+                CapRights::MEM_FULL,
+                b.id.0,
+                tb,
+            ))
+            .unwrap();
+        (caps_a, caps_b, a, b, mem_a, mem_b)
+    }
+
+    #[test]
+    fn all_ok_ignores_event_count() {
+        let mut r = BlastReport {
+            mem_ok: true,
+            activity_ok: true,
+            cut_ok: true,
+            smmu_ok: true,
+            events: 0,
+        };
+        assert!(r.all_ok());
+        r.events = u32::MAX;
+        assert!(r.all_ok());
+        r.smmu_ok = false;
+        assert!(!r.all_ok(), "events must not rescue a failed axis");
+    }
+
+    #[test]
+    fn stream_ids_are_distinct_accel_streams() {
+        assert_eq!(SID_A, StreamId::accel(ChipletId(0), TileId(2), 0).0);
+        assert_eq!(SID_B, StreamId::accel(ChipletId(1), TileId(3), 0).0);
+        assert_ne!(StreamId::from_raw(SID_A), StreamId::from_raw(SID_B));
+    }
+
+    #[test]
+    fn cross_tenant_mint_refused_without_consuming_a_slot() {
+        let (caps_a, mut caps_b, a, b, _, mem_b) = two_tenant_memory();
+        let forged = Capability::new(CapKind::Memory, CapRights::MEM_FULL, a.id.0, TenantId(1));
+        assert_eq!(caps_b.mint(forged), Err(CapError::CrossTenant));
+        assert!(!caps_b.holds(CapKind::Memory, a.id.0));
+        assert!(!caps_a.holds(CapKind::Memory, b.id.0));
+        // The refusal left B's own cap intact and the next slot unused.
+        assert!(caps_b
+            .require(mem_b, CapKind::Memory, CapRights::MAP)
+            .is_ok());
+        let next = caps_b
+            .mint(Capability::new(
+                CapKind::Memory,
+                CapRights::MEM_FULL,
+                b.id.0,
+                TenantId(2),
+            ))
+            .unwrap();
+        assert_eq!(next.0, mem_b.0 + 1);
+    }
+
+    #[test]
+    fn cut_cap_gate_refuses_before_placement() {
+        let (graph, cut) = SpectralCut::qemu_chiplet_cut(400).unwrap();
+        let ta = TenantId(1);
+        let mut caps_a = CapTable::new(ta);
+        let cut_a = caps_a
+            .mint(Capability::new(
+                CapKind::SpectralCut,
+                CapRights::CUT_FULL,
+                cut.id.0,
+                ta,
+            ))
+            .unwrap();
+        assert!(bind_place(&caps_a, cut_a, &cut, &graph, TileId(2), Some(BankId(0))).is_ok());
+        assert_eq!(
+            bind_place(&caps_a, cut_a, &cut, &graph, TileId(1), Some(BankId(0))),
+            Err(CutError::CrossCut)
+        );
+        // A table without the cap reports NotBound even for the CrossCut tile:
+        // the capability check runs before the placement check.
+        let empty = CapTable::new(TenantId(2));
+        for tile in [TileId(1), TileId(2)] {
+            assert_eq!(
+                bind_place(&empty, cut_a, &cut, &graph, tile, Some(BankId(0))),
+                Err(CutError::NotBound)
+            );
+        }
+        // B's slot at the same index holding a Memory cap is the wrong kind.
+        let (_, caps_b, ..) = two_tenant_memory();
+        assert_eq!(
+            bind_place(&caps_b, cut_a, &cut, &graph, TileId(1), Some(BankId(0))),
+            Err(CutError::NotBound)
+        );
+    }
+
+    #[test]
+    fn cptr_names_the_holders_own_slot_not_the_peers_object() {
+        let (_, caps_b, a, b, mem_a, mem_b) = two_tenant_memory();
+        // Both tenants minted into slot 0; A's CPtr value in B's table
+        // resolves to B's arena, never A's.
+        assert_eq!(mem_a, mem_b);
+        let seen = caps_b.lookup(mem_a).unwrap();
+        assert_eq!(seen.object, b.id.0);
+        assert_ne!(seen.object, a.id.0);
+        assert_eq!(seen.tenant, TenantId(2));
+    }
+
+    #[test]
+    fn smmu_wrong_sid_and_tenant_refusals_leave_mappings_intact() {
+        let (caps_a, caps_b, a, b, mem_a, mem_b) = two_tenant_memory();
+        let mut iommu = IommuMap::new();
+        let sid_a = StreamId::from_raw(SID_A);
+        let sid_b = StreamId::from_raw(SID_B);
+        let pin_a = iommu
+            .map(
+                caps_a.lookup(mem_a).unwrap(),
+                MapRequest::pin_accel(a.base, a.size, sid_a),
+            )
+            .unwrap();
+        // Unbound SID aborts before any table walk.
+        assert_eq!(iommu.walk(sid_b, pin_a.iova), Err(MapError::StreamAbort));
+        assert_eq!(
+            iommu.resolve_result(SID_B, pin_a.iova, None),
+            Err(MapError::StreamAbort)
+        );
+        let pin_b = iommu
+            .map(
+                caps_b.lookup(mem_b).unwrap(),
+                MapRequest::pin_accel(b.base, b.size, sid_b),
+            )
+            .unwrap();
+        assert_eq!(
+            iommu.resolve_result(SID_B, pin_a.iova, None),
+            Err(MapError::WrongStream)
+        );
+        // Tenant mismatch on a bound SID is refused before the walk.
+        assert_eq!(
+            iommu.resolve_result(SID_A, pin_a.iova, Some(TenantId(2))),
+            Err(MapError::CrossTenant)
+        );
+        assert_eq!(
+            iommu.resolve_result(SID_A, pin_a.iova, Some(TenantId(1))),
+            Ok(a.base)
+        );
+        assert_eq!(iommu.walk(sid_a, pin_a.iova).map(|w| w.pa), Ok(a.base));
+        assert_eq!(iommu.walk(sid_b, pin_b.iova).map(|w| w.pa), Ok(b.base));
+    }
 }
