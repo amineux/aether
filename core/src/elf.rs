@@ -150,25 +150,27 @@ pub fn parse_elf64(bytes: &[u8]) -> Result<ElfImage, ElfError> {
         }; MAX_LOADS],
     };
 
-    for i in 0..phnum as usize {
-        let off = phoff
-            .checked_add((i * PHDR_SIZE) as u64)
-            .ok_or(ElfError::Truncated)? as usize;
-        if bytes.len() < off + PHDR_SIZE {
-            return Err(ElfError::Truncated);
-        }
-        let p_type = r32(bytes, off)?;
+    let table_start = usize::try_from(phoff).map_err(|_| ElfError::Truncated)?;
+    let table_len = usize::from(phnum) * PHDR_SIZE; // phnum is bounded above.
+    let table_end = table_start
+        .checked_add(table_len)
+        .ok_or(ElfError::Truncated)?;
+    let table = bytes
+        .get(table_start..table_end)
+        .ok_or(ElfError::Truncated)?;
+    for phdr in table.chunks_exact(PHDR_SIZE) {
+        let p_type = r32(phdr, 0)?;
         if p_type != PT_LOAD {
             continue;
         }
         if image.n_loads >= MAX_LOADS {
             return Err(ElfError::TooManyLoads);
         }
-        let flags = r32(bytes, off + 4)?;
-        let offset = r64(bytes, off + 8)?;
-        let vaddr = r64(bytes, off + 16)?;
-        let filesz = r64(bytes, off + 32)?;
-        let memsz = r64(bytes, off + 40)?;
+        let flags = r32(phdr, 4)?;
+        let offset = r64(phdr, 8)?;
+        let vaddr = r64(phdr, 16)?;
+        let filesz = r64(phdr, 32)?;
+        let memsz = r64(phdr, 40)?;
         if memsz < filesz {
             return Err(ElfError::BadSegment);
         }
@@ -176,7 +178,7 @@ pub fn parse_elf64(bytes: &[u8]) -> Result<ElfImage, ElfError> {
         if file_end > bytes.len() as u64 {
             return Err(ElfError::BadSegment);
         }
-        if vaddr == 0 && memsz > 0 {
+        if vaddr.checked_add(memsz).is_none() || (vaddr == 0 && memsz > 0) {
             return Err(ElfError::BadSegment);
         }
         image.loads[image.n_loads] = LoadSeg {
@@ -190,6 +192,54 @@ pub fn parse_elf64(bytes: &[u8]) -> Result<ElfImage, ElfError> {
     }
     if image.n_loads == 0 {
         return Err(ElfError::Empty);
+    }
+    Ok(image)
+}
+
+/// Preflight the kernel's static image load before reservation, zeroing or
+/// copying. Bind to the running machine, require a file-backed executable
+/// entry, and reject overlapping memory ranges (including zero-filled tails).
+/// Segment flags describe the image here; this does not install W^X mappings,
+/// decode instructions, authenticate an image or apply relocations.
+pub fn parse_elf64_for_load(
+    bytes: &[u8],
+    machine: u16,
+    base: u64,
+    end: u64,
+) -> Result<ElfImage, ElfError> {
+    let image = parse_elf64(bytes)?;
+    if r16(bytes, 18)? != machine {
+        return Err(ElfError::BadMachine);
+    }
+    if base >= end || !loads_in_window(&image, base, end) {
+        return Err(ElfError::BadSegment);
+    }
+    let mut entry_loaded = false;
+    for (i, seg) in image.loads().iter().enumerate() {
+        let seg_end = seg
+            .vaddr
+            .checked_add(seg.memsz)
+            .ok_or(ElfError::BadSegment)?;
+        let file_end = seg
+            .vaddr
+            .checked_add(seg.filesz)
+            .ok_or(ElfError::BadSegment)?;
+        entry_loaded |= seg.flags & PF_X != 0 && image.entry >= seg.vaddr && image.entry < file_end;
+        if seg.memsz == 0 {
+            continue;
+        }
+        for prior in &image.loads()[..i] {
+            let prior_end = prior
+                .vaddr
+                .checked_add(prior.memsz)
+                .ok_or(ElfError::BadSegment)?;
+            if prior.memsz != 0 && seg.vaddr < prior_end && prior.vaddr < seg_end {
+                return Err(ElfError::BadSegment);
+            }
+        }
+    }
+    if !entry_loaded {
+        return Err(ElfError::BadSegment);
     }
     Ok(image)
 }
@@ -392,4 +442,146 @@ mod tests {
         let bytes = minimal_exec_machine(0x1000, 0x1000, b"abcd", 3); // EM_386
         assert_eq!(parse_elf64(&bytes).unwrap_err(), ElfError::BadMachine);
     }
+
+    #[test]
+    fn program_header_offsets_cannot_wrap_or_panic() {
+        for offset in [
+            u64::MAX,
+            u64::MAX - PHDR_SIZE as u64 + 1,
+            u32::MAX as u64,
+            240,
+        ] {
+            let mut bytes = minimal_exec(0x1000, 0x1000, b"code");
+            write64(&mut bytes, 32, offset);
+            assert_eq!(parse_elf64(&bytes), Err(ElfError::Truncated));
+        }
+        let mut bytes = minimal_exec(0x1000, 0x1000, b"code");
+        write64(&mut bytes, 32, 256 - PHDR_SIZE as u64);
+        write16(&mut bytes, 56, 2); // First header fits; the complete table does not.
+        assert_eq!(parse_elf64(&bytes), Err(ElfError::Truncated));
+    }
+
+    #[test]
+    fn wrapping_segment_memory_span_is_rejected_by_parser() {
+        let mut bytes = minimal_exec(u64::MAX - 3, u64::MAX - 3, b"code");
+        assert_eq!(parse_elf64(&bytes), Err(ElfError::BadSegment));
+        write64(&mut bytes, 80, u64::MAX - 12);
+        assert!(parse_elf64(&bytes).is_ok()); // Exclusive end may equal u64::MAX.
+    }
+
+    #[test]
+    fn boot_preflight_binds_each_supported_machine_to_native_image() {
+        let machines = [
+            (EM_X86_64, 0x0200_0000),
+            (EM_RISCV, 0x8200_0000),
+            (EM_AARCH64, 0x4200_0000),
+        ];
+        for (machine, base) in machines {
+            let bytes = minimal_exec_machine(base, base, b"code", machine);
+            for (expected, _) in machines {
+                let result = parse_elf64_for_load(&bytes, expected, base, base + 0x20_0000);
+                if expected == machine {
+                    assert!(result.is_ok());
+                } else {
+                    assert_eq!(result, Err(ElfError::BadMachine));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn boot_entry_must_be_file_backed_and_executable() {
+        let good = minimal_exec(0x1000, 0x1000, b"code");
+        for entry in [0x1000, 0x1003] {
+            let mut bytes = good;
+            write64(&mut bytes, 24, entry);
+            assert!(parse_elf64_for_load(&bytes, EM_X86_64, 0x1000, 0x3000).is_ok());
+        }
+        for entry in [0x1004, 0x100B, 0x1010, 0x2FFF] {
+            let mut bytes = good;
+            write64(&mut bytes, 24, entry); // BSS, exclusive tail, or an image gap.
+            assert_eq!(
+                parse_elf64_for_load(&bytes, EM_X86_64, 0x1000, 0x3000),
+                Err(ElfError::BadSegment)
+            );
+        }
+        for flags in [PF_R, PF_R | PF_W, 0] {
+            let mut bytes = good;
+            write32(&mut bytes, 68, flags);
+            assert_eq!(
+                parse_elf64_for_load(&bytes, EM_X86_64, 0x1000, 0x3000),
+                Err(ElfError::BadSegment)
+            );
+        }
+        let mut bytes = good;
+        write64(&mut bytes, 96, 0); // An executable zero-fill-only segment is not code.
+        assert_eq!(
+            parse_elf64_for_load(&bytes, EM_X86_64, 0x1000, 0x3000),
+            Err(ElfError::BadSegment)
+        );
+    }
+
+    fn two_loads(second: u64) -> [u8; 512] {
+        let mut bytes = [0; 512];
+        bytes[..EHDR_SIZE + PHDR_SIZE]
+            .copy_from_slice(&minimal_exec(0x1000, 0x1000, b"code")[..EHDR_SIZE + PHDR_SIZE]);
+        write16(&mut bytes, 56, 2);
+        write64(&mut bytes, 72, 256);
+        write64(&mut bytes, 104, 16);
+        let off = EHDR_SIZE + PHDR_SIZE;
+        write32(&mut bytes, off, PT_LOAD);
+        write32(&mut bytes, off + 4, PF_R | PF_X);
+        write64(&mut bytes, off + 8, 320);
+        write64(&mut bytes, off + 16, second);
+        write64(&mut bytes, off + 32, 4);
+        write64(&mut bytes, off + 40, 16);
+        bytes[256..260].copy_from_slice(b"code");
+        bytes[320..324].copy_from_slice(b"next");
+        bytes
+    }
+
+    #[test]
+    fn boot_loads_reject_file_and_zero_fill_overlaps_but_allow_adjacency() {
+        for second in [0x1000, 0x1002, 0x1004, 0x100F] {
+            let bytes = two_loads(second);
+            assert_eq!(
+                parse_elf64_for_load(&bytes, EM_X86_64, 0x1000, 0x3000),
+                Err(ElfError::BadSegment)
+            );
+        }
+        for second in [0x1010, 0x1020] {
+            let mut bytes = two_loads(second);
+            assert!(parse_elf64_for_load(&bytes, EM_X86_64, 0x1000, 0x3000).is_ok());
+            // Program-header order need not match address order; entry can be
+            // in a later executable segment while the first is read-only.
+            write32(&mut bytes, 68, PF_R);
+            write64(&mut bytes, 24, second);
+            assert!(parse_elf64_for_load(&bytes, EM_X86_64, 0x1000, 0x3000).is_ok());
+            let (first, rest) = bytes[EHDR_SIZE..EHDR_SIZE + 2 * PHDR_SIZE].split_at_mut(PHDR_SIZE);
+            first.swap_with_slice(rest);
+            assert!(parse_elf64_for_load(&bytes, EM_X86_64, 0x1000, 0x3000).is_ok());
+        }
+    }
+
+    #[test]
+    fn boot_preflight_checks_complete_window_and_empty_segments() {
+        let bytes = two_loads(0x2000);
+        for (base, end) in [
+            (0x1000, 0x200F),
+            (0x1001, 0x3000),
+            (0x1000, 0x1000),
+            (0x3000, 0x1000),
+        ] {
+            assert_eq!(
+                parse_elf64_for_load(&bytes, EM_X86_64, base, end),
+                Err(ElfError::BadSegment)
+            );
+        }
+        let mut bytes = two_loads(0x1002);
+        write64(&mut bytes, EHDR_SIZE + PHDR_SIZE + 32, 0);
+        write64(&mut bytes, EHDR_SIZE + PHDR_SIZE + 40, 0);
+        // Empty PT_LOAD cannot overwrite code and does not overlap its range.
+        assert!(parse_elf64_for_load(&bytes, EM_X86_64, 0x1000, 0x3000).is_ok());
+    }
+
 }

@@ -6,7 +6,7 @@
 //! `/init` (and `/probe`) rather than touching those blobs at the load
 //! site.
 
-use aether_core::elf::{loads_in_window, parse_elf64};
+use aether_core::elf::parse_elf64_for_load;
 #[cfg(target_arch = "x86_64")]
 use aether_core::ramfs::PROBE_PATH;
 use aether_core::ramfs::{RamFs, INIT_PATH};
@@ -87,10 +87,15 @@ fn load_into(elf: &[u8], base: u64, end: u64, name: &str) -> Result<u64, &'stati
     if elf.is_empty() {
         return Err("user ELF missing (build user/ first)");
     }
-    let image = parse_elf64(elf).map_err(|_| "ELF parse failed")?;
-    if !loads_in_window(&image, base, end) {
-        return Err("ELF loads outside its 2 MiB window");
-    }
+    #[cfg(target_arch = "x86_64")]
+    let machine = aether_core::elf::EM_X86_64;
+    #[cfg(target_arch = "riscv64")]
+    let machine = aether_core::elf::EM_RISCV;
+    #[cfg(target_arch = "aarch64")]
+    let machine = aether_core::elf::EM_AARCH64;
+    let image = parse_elf64_for_load(elf, machine, base, end)
+        .map_err(|_| "ELF boot preflight failed")?;
+    write_str("[boot] ELF load preflight ok (native machine, file-backed entry, disjoint loads)\r\n");
     frame::reserve_range(base, end);
     unsafe {
         core::ptr::write_bytes(paging::phys_va(base) as *mut u8, 0, (end - base) as usize);
