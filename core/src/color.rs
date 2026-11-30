@@ -141,8 +141,7 @@ pub fn run_uncolored_compute_demo() -> UncoloredComputeReport {
     let colored = BankColor::new(TenantId(1), home);
 
     let colored_ok = admit_wave(1, Phase::Compute, Some(colored), home).is_ok();
-    let uncolored =
-        admit_wave(1, Phase::Compute, None, home) == Err(ColorError::Uncolored);
+    let uncolored = admit_wave(1, Phase::Compute, None, home) == Err(ColorError::Uncolored);
     let exchange_ok = admit_wave(1, Phase::Exchange, Some(colored), home).is_ok();
 
     UncoloredComputeReport {
@@ -265,5 +264,206 @@ mod tests {
         assert!(r.foreign_tenant, "foreign tenant Compute → ForeignTenant");
         assert!(r.exchange_ok, "Exchange still admits foreign-tenant color");
         assert!(r.all_ok());
+    }
+
+    #[test]
+    fn bank_color_constructors_and_assignment() {
+        let u = BankColor::unassigned(BankId(3));
+        assert_eq!(u.tenant, TenantId(0));
+        assert_eq!(u.bank, BankId(3), "unassigned keeps the bank");
+        assert!(!u.is_assigned());
+        let c = BankColor::new(TenantId(7), BankId(3));
+        assert!(c.is_assigned());
+        assert_ne!(c, u, "same bank, different tenant paint");
+        // Tenant 0 is the unassigned sentinel even via `new`.
+        assert_eq!(BankColor::new(TenantId(0), BankId(3)), u);
+        assert!(!BankColor::new(TenantId(0), BankId(3)).is_assigned());
+        assert!(BankColor::new(TenantId(u32::MAX), BankId(u8::MAX)).is_assigned());
+    }
+
+    #[test]
+    fn compute_gate_order_uncolored_then_tenant_then_bank() {
+        let home = BankId(0);
+        // Unassigned paint on a foreign bank reports Uncolored, not ForeignBank.
+        assert_eq!(
+            admit_wave(
+                1,
+                Phase::Compute,
+                Some(BankColor::unassigned(BankId(1))),
+                home
+            ),
+            Err(ColorError::Uncolored)
+        );
+        // Foreign tenant on a foreign bank reports ForeignTenant first.
+        assert_eq!(
+            admit_wave(
+                1,
+                Phase::Compute,
+                Some(BankColor::new(TenantId(2), BankId(1))),
+                home
+            ),
+            Err(ColorError::ForeignTenant)
+        );
+        // Right tenant, wrong bank: ForeignBank.
+        assert_eq!(
+            admit_wave(
+                1,
+                Phase::Compute,
+                Some(BankColor::new(TenantId(1), BankId(1))),
+                home
+            ),
+            Err(ColorError::ForeignBank)
+        );
+    }
+
+    #[test]
+    fn job_tenant_zero_cannot_claim_unassigned_paint() {
+        // The sentinel tenant 0 never matches an unassigned arena.
+        assert_eq!(
+            admit_wave(
+                0,
+                Phase::Compute,
+                Some(BankColor::unassigned(BankId(0))),
+                BankId(0)
+            ),
+            Err(ColorError::Uncolored)
+        );
+        assert_eq!(
+            admit_wave(
+                0,
+                Phase::Compute,
+                Some(BankColor::new(TenantId(1), BankId(0))),
+                BankId(0)
+            ),
+            Err(ColorError::ForeignTenant)
+        );
+    }
+
+    #[test]
+    fn only_exchange_bypasses_the_color_gate() {
+        let home = BankId(0);
+        let cases = [
+            None,
+            Some(BankColor::unassigned(home)),
+            Some(BankColor::new(TenantId(2), home)),
+            Some(BankColor::new(TenantId(1), BankId(1))),
+            Some(BankColor::new(TenantId(2), BankId(1))),
+        ];
+        for color in cases {
+            assert!(
+                admit_wave(1, Phase::Exchange, color, home).is_ok(),
+                "{color:?}"
+            );
+            // Barrier is not an exchange path: gated exactly like Compute.
+            assert_eq!(
+                admit_wave(1, Phase::Barrier, color, home),
+                admit_wave(1, Phase::Compute, color, home),
+                "{color:?}"
+            );
+            assert!(
+                admit_wave(1, Phase::Barrier, color, home).is_err(),
+                "{color:?}"
+            );
+        }
+        assert!(admit_wave(
+            1,
+            Phase::Barrier,
+            Some(BankColor::new(TenantId(1), home)),
+            home
+        )
+        .is_ok());
+    }
+
+    #[test]
+    fn arena_alloc_paints_the_bank_actually_granted() {
+        use crate::arena::{ArenaAllocator, ArenaRequest};
+        use crate::types::PhysAddr;
+        let mut alloc = ArenaAllocator::new(&[
+            (BankId(0), PhysAddr(0x1000_0000), 0x10_0000),
+            (BankId(1), PhysAddr(0x2000_0000), 0x10_0000),
+        ])
+        .unwrap();
+        // Request paint names bank 0 but prefers bank 1: the arena is
+        // painted with the granted bank, not the requested paint's bank.
+        let req = ArenaRequest::tensor(0x1000, Some(BankId(1)))
+            .with_color(BankColor::new(TenantId(1), BankId(0)));
+        let ar = alloc.alloc(req).unwrap();
+        assert_eq!(ar.bank, BankId(1));
+        assert_eq!(ar.color, BankColor::new(TenantId(1), BankId(1)));
+        assert!(admit_arena_wave(1, Phase::Compute, &ar, BankId(1)).is_ok());
+        assert_eq!(
+            admit_arena_wave(1, Phase::Compute, &ar, BankId(0)),
+            Err(ColorError::ForeignBank)
+        );
+        assert_eq!(
+            admit_arena_wave(2, Phase::Compute, &ar, BankId(1)),
+            Err(ColorError::ForeignTenant)
+        );
+    }
+
+    #[test]
+    fn uncolored_arena_admits_compute_only_after_transfer() {
+        use crate::arena::{ArenaAllocator, ArenaRequest};
+        use crate::types::PhysAddr;
+        let mut alloc =
+            ArenaAllocator::new(&[(BankId(0), PhysAddr(0x1000_0000), 0x10_0000)]).unwrap();
+        let ar = alloc.alloc(ArenaRequest::tensor(0x1000, None)).unwrap();
+        assert_eq!(ar.color, BankColor::unassigned(BankId(0)));
+        assert_eq!(
+            admit_arena_wave(1, Phase::Compute, &ar, BankId(0)),
+            Err(ColorError::Uncolored)
+        );
+        assert!(admit_arena_wave(1, Phase::Exchange, &ar, BankId(0)).is_ok());
+
+        alloc.transfer_owner(ar.id, None, 4, 1).unwrap();
+        let painted = *alloc.get(ar.id).unwrap();
+        assert_eq!(painted.color, BankColor::new(TenantId(1), BankId(0)));
+        assert!(admit_arena_wave(1, Phase::Compute, &painted, BankId(0)).is_ok());
+        assert_eq!(
+            admit_arena_wave(2, Phase::Compute, &painted, BankId(0)),
+            Err(ColorError::ForeignTenant)
+        );
+    }
+
+    #[test]
+    fn every_report_field_gates_all_ok() {
+        for i in 0..3 {
+            let mut f = [true; 3];
+            f[i] = false;
+            let b = BankColorReport {
+                same_ok: f[0],
+                foreign_bank: f[1],
+                exchange_ok: f[2],
+            };
+            let u = UncoloredComputeReport {
+                colored_ok: f[0],
+                uncolored: f[1],
+                exchange_ok: f[2],
+            };
+            let t = ForeignTenantColorReport {
+                same_ok: f[0],
+                foreign_tenant: f[1],
+                exchange_ok: f[2],
+            };
+            assert!(!b.all_ok() && !u.all_ok() && !t.all_ok(), "field {i}");
+        }
+        assert!(BankColorReport {
+            same_ok: true,
+            foreign_bank: true,
+            exchange_ok: true
+        }
+        .all_ok());
+        assert!(UncoloredComputeReport {
+            colored_ok: true,
+            uncolored: true,
+            exchange_ok: true
+        }
+        .all_ok());
+        assert!(ForeignTenantColorReport {
+            same_ok: true,
+            foreign_tenant: true,
+            exchange_ok: true
+        }
+        .all_ok());
     }
 }
