@@ -443,3 +443,21 @@ frame allocation failure after a mapped prefix and collides with a pre-existing
 leaf. Each failure must preserve both page-table observations and allocator usage;
 the collision fixture is rolled back as well before userspace starts. This is
 software/QEMU evidence, not hardware isolation or general address-space teardown.
+
+### Static boot ELF preflight
+
+Before reserving frames, zeroing the image window or copying any load segment,
+the boot loader binds `e_machine` to the running CPU architecture. It requires
+the entry byte to belong to file-backed bytes of an executable PT_LOAD, refuses
+overlapping nonempty memory spans (including BSS tails), and verifies that every
+load remains in the assigned user window. Program-header table arithmetic and
+segment address arithmetic are checked before indexing, including hostile
+near-u64-limit offsets. Malformed images return existing ELF error classes.
+
+The shared parser/preflight is exercised by host regressions; all seven QEMU
+gates require successful preflight of the real native boot image(s) and the
+existing complete user protocols. These checks validate static image structure,
+not instruction contents, authenticity or a secure-boot signature. Executable
+segment flags gate the initial entry only: user image mappings still have their
+existing coarse permissions, so this does not claim W^X or NX enforcement.
+ET_DYN/relocations, dynamic linking and address-space teardown remain unsupported.
