@@ -562,41 +562,46 @@ fn alloc_zeroed_page() -> Option<u64> {
 /// 4 KiB trampoline pages, no HH, no identity 4 GiB. `unmap` clears those
 /// 2 MiB leaves (they are not mapped unless they overlap the user window).
 #[cfg(target_arch = "x86_64")]
-pub fn clone_user_aspace(user_lo: u64, user_hi: u64, unmap: &[u64]) -> Option<u64> {
-    let pml4 = alloc_zeroed_page()?;
-    let pdpt = alloc_zeroed_page()?;
-    let pd0 = alloc_zeroed_page()?;
-    let pt = alloc_zeroed_page()?;
+fn clone_user_aspace_with(
+    user_lo: u64,
+    user_hi: u64,
+    unmap: &[u64],
+    allocate: impl FnMut() -> Option<u64>,
+) -> Option<u64> {
+    crate::aspace_alloc::build_private::<4>(
+        allocate,
+        |pa| frame::free(PhysAddr(pa)),
+        |[pml4, pdpt, pd0, pt]| {
+            write64(pml4, (pdpt & !0xFFF) | P | RW | US);
+            write64(pdpt, (pd0 & !0xFFF) | P | RW | US);
+            write64(pd0, (pt & !0xFFF) | P | RW);
 
-    write64(pml4, (pdpt & !0xFFF) | P | RW | US);
-    write64(pdpt, (pd0 & !0xFFF) | P | RW | US);
-    write64(pd0, (pt & !0xFFF) | P | RW);
+            for &pa in &KPTI_TRAMP_PAS {
+                let i = (pa >> 12) & 0x1FF;
+                write64(pt + i * 8, (pa & !0xFFF) | P | RW);
+            }
 
-    for &pa in &KPTI_TRAMP_PAS {
-        let i = (pa >> 12) & 0x1FF;
-        write64(pt + i * 8, (pa & !0xFFF) | P | RW);
-    }
+            let mut va = user_lo & !0x1F_FFFF;
+            while va < user_hi {
+                let i3 = (va >> 30) & 0x1FF;
+                let i2 = (va >> 21) & 0x1FF;
+                if i3 == 0 {
+                    write64(pd0 + i2 * 8, (va & !0x1F_FFFF) | P | RW | US | PS);
+                }
+                va += 0x20_0000;
+            }
 
-    let mut va = user_lo & !0x1F_FFFF;
-    while va < user_hi {
-        let i3 = (va >> 30) & 0x1FF;
-        let i2 = (va >> 21) & 0x1FF;
-        if i3 == 0 {
-            write64(pd0 + i2 * 8, (va & !0x1F_FFFF) | P | RW | US | PS);
-        }
-        va += 0x20_0000;
-    }
+            for &u in unmap {
+                let i3 = (u >> 30) & 0x1FF;
+                let i2 = (u >> 21) & 0x1FF;
+                if i3 == 0 {
+                    write64(pd0 + i2 * 8, 0);
+                }
+            }
 
-    for &u in unmap {
-        let i3 = (u >> 30) & 0x1FF;
-        let i2 = (u >> 21) & 0x1FF;
-        if i3 == 0 {
-            write64(pd0 + i2 * 8, 0);
-        }
-    }
-
-    let _ = register_pcid(pml4);
-    Some(pml4)
+            Some(pml4)
+        },
+    )
 }
 
 /// PTE address of the 4 KiB leaf at `va`, or `None` if the walk is a
@@ -1488,50 +1493,59 @@ pub fn user_mapped(root: u64, va: u64) -> bool {
 /// Clone the kernel identity map into a new satp root. U only on
 /// `[user_lo, user_hi)`; each VA in `unmap` loses V on its 2 MiB leaf.
 #[cfg(target_arch = "riscv64")]
-pub fn clone_user_aspace(user_lo: u64, user_hi: u64, unmap: &[u64]) -> Option<u64> {
-    let kroot = kernel_cr3();
-    let new_l2 = alloc_zeroed_page()?;
-    unsafe {
-        core::ptr::copy_nonoverlapping(kroot as *const u8, new_l2 as *mut u8, 4096);
-    }
-    let vpn2 = ((user_lo >> 30) & 0x1FF) as usize;
-    let l2e = read64(new_l2 + vpn2 as u64 * 8);
-    if l2e & PTE_V == 0 {
-        return None;
-    }
-    let l1 = alloc_zeroed_page()?;
-    if l2e & PTE_LEAF != 0 {
-        let gphys = ((l2e >> 10) & 0x0FFF_FFFF_FFFF) << 12;
-        let gphys = gphys & !0x3FFF_FFFF;
-        for j in 0..512u64 {
-            write64(l1 + j * 8, meg_pte(gphys + j * 0x20_0000, false));
-        }
-    } else {
-        let old_l1 = ((l2e >> 10) & 0x0FFF_FFFF_FFFF) << 12;
-        unsafe {
-            core::ptr::copy_nonoverlapping(old_l1 as *const u8, l1 as *mut u8, 4096);
-        }
-        for j in 0..512u64 {
-            let e = read64(l1 + j * 8);
-            write64(l1 + j * 8, (e & !PTE_U) | PTE_G);
-        }
-    }
-    let mut va = user_lo & !0x1F_FFFF;
-    while va < user_hi {
-        if ((va >> 30) & 0x1FF) as usize == vpn2 {
-            let i1 = ((va >> 21) & 0x1FF) as usize;
-            write64(l1 + i1 as u64 * 8, meg_pte(va, true));
-        }
-        va += 0x20_0000;
-    }
-    for &u in unmap {
-        if ((u >> 30) & 0x1FF) as usize == vpn2 {
-            let i1 = ((u >> 21) & 0x1FF) as usize;
-            write64(l1 + i1 as u64 * 8, read64(l1 + i1 as u64 * 8) & !PTE_V);
-        }
-    }
-    write64(new_l2 + vpn2 as u64 * 8, ((l1 >> 12) << 10) | PTE_V);
-    Some(new_l2)
+fn clone_user_aspace_with(
+    user_lo: u64,
+    user_hi: u64,
+    unmap: &[u64],
+    allocate: impl FnMut() -> Option<u64>,
+) -> Option<u64> {
+    crate::aspace_alloc::build_private::<2>(
+        allocate,
+        |pa| frame::free(PhysAddr(pa)),
+        |[new_l2, l1]| {
+            let kroot = kernel_cr3();
+            unsafe {
+                core::ptr::copy_nonoverlapping(kroot as *const u8, new_l2 as *mut u8, 4096);
+            }
+            let vpn2 = ((user_lo >> 30) & 0x1FF) as usize;
+            let l2e = read64(new_l2 + vpn2 as u64 * 8);
+            if l2e & PTE_V == 0 {
+                return None;
+            }
+            if l2e & PTE_LEAF != 0 {
+                let gphys = ((l2e >> 10) & 0x0FFF_FFFF_FFFF) << 12;
+                let gphys = gphys & !0x3FFF_FFFF;
+                for j in 0..512u64 {
+                    write64(l1 + j * 8, meg_pte(gphys + j * 0x20_0000, false));
+                }
+            } else {
+                let old_l1 = ((l2e >> 10) & 0x0FFF_FFFF_FFFF) << 12;
+                unsafe {
+                    core::ptr::copy_nonoverlapping(old_l1 as *const u8, l1 as *mut u8, 4096);
+                }
+                for j in 0..512u64 {
+                    let e = read64(l1 + j * 8);
+                    write64(l1 + j * 8, (e & !PTE_U) | PTE_G);
+                }
+            }
+            let mut va = user_lo & !0x1F_FFFF;
+            while va < user_hi {
+                if ((va >> 30) & 0x1FF) as usize == vpn2 {
+                    let i1 = ((va >> 21) & 0x1FF) as usize;
+                    write64(l1 + i1 as u64 * 8, meg_pte(va, true));
+                }
+                va += 0x20_0000;
+            }
+            for &u in unmap {
+                if ((u >> 30) & 0x1FF) as usize == vpn2 {
+                    let i1 = ((u >> 21) & 0x1FF) as usize;
+                    write64(l1 + i1 as u64 * 8, read64(l1 + i1 as u64 * 8) & !PTE_V);
+                }
+            }
+            write64(new_l2 + vpn2 as u64 * 8, ((l1 >> 12) << 10) | PTE_V);
+            Some(new_l2)
+        },
+    )
 }
 
 /// Map one U+RW 4 KiB anonymous page. Splits a 2 MiB leaf if needed.
@@ -1875,49 +1889,61 @@ pub fn user_mapped(root: u64, va: u64) -> bool {
 /// Clone the kernel identity map into a new TTBR0. AP_EL0 only on
 /// `[user_lo, user_hi)`; each VA in `unmap` loses valid on its 2 MiB leaf.
 #[cfg(target_arch = "aarch64")]
-pub fn clone_user_aspace(user_lo: u64, user_hi: u64, unmap: &[u64]) -> Option<u64> {
-    let kroot = kernel_cr3();
-    let new_l1 = alloc_zeroed_page()?;
-    unsafe {
-        core::ptr::copy_nonoverlapping(kroot as *const u8, new_l1 as *mut u8, 4096);
-    }
-    let i1 = ((user_lo >> 30) & 0x1FF) as usize;
-    let l1e = read64(new_l1 + i1 as u64 * 8);
-    if l1e & PTE_VALID == 0 {
-        return None;
-    }
-    let l2 = alloc_zeroed_page()?;
-    if l1e & PTE_TABLE == 0 {
-        let gphys = user_lo & !0x3FFF_FFFF;
-        for j in 0..512u64 {
-            write64(l2 + j * 8, meg_block(gphys + j * 0x20_0000, false));
-        }
-    } else {
-        let old_l2 = l1e & 0x0000_FFFF_FFFF_F000;
-        unsafe {
-            core::ptr::copy_nonoverlapping(old_l2 as *const u8, l2 as *mut u8, 4096);
-        }
-        for j in 0..512u64 {
-            let e = read64(l2 + j * 8);
-            write64(l2 + j * 8, (e & !PTE_AP_EL0) | PTE_UXN);
-        }
-    }
-    let mut va = user_lo & !0x1F_FFFF;
-    while va < user_hi {
-        if ((va >> 30) & 0x1FF) as usize == i1 {
-            let i2 = ((va >> 21) & 0x1FF) as usize;
-            write64(l2 + i2 as u64 * 8, meg_block(va, true));
-        }
-        va += 0x20_0000;
-    }
-    for &u in unmap {
-        if ((u >> 30) & 0x1FF) as usize == i1 {
-            let i2 = ((u >> 21) & 0x1FF) as usize;
-            write64(l2 + i2 as u64 * 8, read64(l2 + i2 as u64 * 8) & !PTE_VALID);
-        }
-    }
-    write64(new_l1 + i1 as u64 * 8, (l2 & 0x0000_FFFF_FFFF_F000) | PTE_VALID | PTE_TABLE);
-    Some(new_l1)
+fn clone_user_aspace_with(
+    user_lo: u64,
+    user_hi: u64,
+    unmap: &[u64],
+    allocate: impl FnMut() -> Option<u64>,
+) -> Option<u64> {
+    crate::aspace_alloc::build_private::<2>(
+        allocate,
+        |pa| frame::free(PhysAddr(pa)),
+        |[new_l1, l2]| {
+            let kroot = kernel_cr3();
+            unsafe {
+                core::ptr::copy_nonoverlapping(kroot as *const u8, new_l1 as *mut u8, 4096);
+            }
+            let i1 = ((user_lo >> 30) & 0x1FF) as usize;
+            let l1e = read64(new_l1 + i1 as u64 * 8);
+            if l1e & PTE_VALID == 0 {
+                return None;
+            }
+            if l1e & PTE_TABLE == 0 {
+                let gphys = user_lo & !0x3FFF_FFFF;
+                for j in 0..512u64 {
+                    write64(l2 + j * 8, meg_block(gphys + j * 0x20_0000, false));
+                }
+            } else {
+                let old_l2 = l1e & 0x0000_FFFF_FFFF_F000;
+                unsafe {
+                    core::ptr::copy_nonoverlapping(old_l2 as *const u8, l2 as *mut u8, 4096);
+                }
+                for j in 0..512u64 {
+                    let e = read64(l2 + j * 8);
+                    write64(l2 + j * 8, (e & !PTE_AP_EL0) | PTE_UXN);
+                }
+            }
+            let mut va = user_lo & !0x1F_FFFF;
+            while va < user_hi {
+                if ((va >> 30) & 0x1FF) as usize == i1 {
+                    let i2 = ((va >> 21) & 0x1FF) as usize;
+                    write64(l2 + i2 as u64 * 8, meg_block(va, true));
+                }
+                va += 0x20_0000;
+            }
+            for &u in unmap {
+                if ((u >> 30) & 0x1FF) as usize == i1 {
+                    let i2 = ((u >> 21) & 0x1FF) as usize;
+                    write64(l2 + i2 as u64 * 8, read64(l2 + i2 as u64 * 8) & !PTE_VALID);
+                }
+            }
+            write64(
+                new_l1 + i1 as u64 * 8,
+                (l2 & 0x0000_FFFF_FFFF_F000) | PTE_VALID | PTE_TABLE,
+            );
+            Some(new_l1)
+        },
+    )
 }
 
 /// Map one EL0+RW 4 KiB anonymous page. Splits a 2 MiB block if needed.
@@ -2052,6 +2078,93 @@ pub fn prove_aspace(init_root: u64, _probe: Option<u64>) -> bool {
         println!("[mm] aspace isolate ok (task-local EL0 leaves; no PAN on cortex-a72)");
     } else {
         println!("[mm] aspace isolate FAIL");
+    }
+    ok
+}
+
+/// Construct a private root before publication. Every newly allocated table
+/// is reclaimed on allocation/build failure; borrowed kernel/image/trampoline
+/// frames are never owned by the rollback helper. PCID registration is last.
+pub fn clone_user_aspace(user_lo: u64, user_hi: u64, unmap: &[u64]) -> Option<u64> {
+    let root = clone_user_aspace_with(user_lo, user_hi, unmap, alloc_zeroed_page)?;
+    #[cfg(target_arch = "x86_64")]
+    let _ = register_pcid(root);
+    Some(root)
+}
+
+/// Inject failures at every real native allocation stage. Also build and free
+/// an unpublished success, and exercise the missing-parent refusal on RV/AA.
+/// No test root is registered, installed or shared with a running thread.
+pub fn aspace_rollback_selfcheck() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    const N: usize = 4;
+    #[cfg(any(target_arch = "riscv64", target_arch = "aarch64"))]
+    const N: usize = 2;
+    #[cfg(target_arch = "x86_64")]
+    let (lo, hi) = (aether_core::USER_IMAGE_BASE, aether_core::USER_IMAGE_END);
+    #[cfg(target_arch = "riscv64")]
+    let (lo, hi) = (
+        aether_core::USER_RV_IMAGE_BASE,
+        aether_core::USER_RV_IMAGE_END,
+    );
+    #[cfg(target_arch = "aarch64")]
+    let (lo, hi) = (
+        aether_core::USER_AA_IMAGE_BASE,
+        aether_core::USER_AA_IMAGE_END,
+    );
+    let ie = crate::arch::irq::save_disable();
+    let baseline = frame::used();
+    let mut ok = true;
+    for fail in 0..N {
+        let mut calls = 0;
+        let result = clone_user_aspace_with(lo, hi, &[], || {
+            let index = calls;
+            calls += 1;
+            if index == fail {
+                None
+            } else {
+                alloc_zeroed_page()
+            }
+        });
+        ok &= result.is_none() && calls == fail + 1 && frame::used() == baseline;
+    }
+    // Track only the new tables: copied kernel pointers remain borrowed.
+    let mut owned = [0u64; N];
+    let mut count = 0;
+    let success = clone_user_aspace_with(lo, hi, &[], || {
+        let pa = alloc_zeroed_page()?;
+        owned[count] = pa;
+        count += 1;
+        Some(pa)
+    });
+    ok &= success == Some(owned[0]) && count == N && frame::used() == baseline + N;
+    if success.is_some() {
+        for pa in owned[..count].iter().rev() {
+            frame::free(PhysAddr(*pa));
+        }
+    }
+    ok &= frame::used() == baseline;
+    #[cfg(any(target_arch = "riscv64", target_arch = "aarch64"))]
+    {
+        #[cfg(target_arch = "riscv64")]
+        let valid = PTE_V;
+        #[cfg(target_arch = "aarch64")]
+        let valid = PTE_VALID;
+        if let Some(index) = (0..512u64).find(|i| read64(kernel_cr3() + i * 8) & valid == 0) {
+            let lo = index << 30;
+            let mut calls = 0;
+            let refused = clone_user_aspace_with(lo, lo + 0x20_0000, &[], || {
+                calls += 1;
+                alloc_zeroed_page()
+            });
+            ok &= refused.is_none() && calls == N && frame::used() == baseline;
+        } else {
+            ok = false;
+        }
+    }
+    crate::arch::irq::restore(ie);
+    if ok {
+        write_str("[mm] private aspace allocation rollback preserves frame count\r\n");
     }
     ok
 }

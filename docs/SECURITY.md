@@ -461,3 +461,25 @@ not instruction contents, authenticity or a secure-boot signature. Executable
 segment flags gate the initial entry only: user image mappings still have their
 existing coarse permissions, so this does not claim W^X or NX enforcement.
 ET_DYN/relocations, dynamic linking and address-space teardown remain unsupported.
+
+### Private address-space construction rollback
+
+The three boot address-space constructors stage their complete owned-table set
+before building: four pages on x86, two on RISC-V/AArch64. Any allocation failure
+frees exactly the allocated prefix; a later missing-parent refusal frees the full
+set. Construction writes only new, unpublished frames. Borrowed kernel tables,
+image memory and x86 trampoline frames are never recursively freed. Ownership
+transfers on success, and x86 PCID registration occurs only after that transfer.
+No TLB shootdown is needed for roots that have never been installed or registered.
+
+Host regressions exercise each allocation failure, late validation refusal and
+ownership transfer through the exact shared helper. Every QEMU boot gate also
+requires real allocator fault injection at every native construction stage,
+successful private construction/cleanup, and a restored allocator frame count.
+RISC-V/AArch64 additionally require the real missing-parent refusal to restore
+that count. Test roots are never installed or registered; existing boot protocols
+then exercise the normal public constructor.
+
+This fixes private page-table allocation failure, not destruction of active
+address spaces, user-thread reaping or rollback of ELF window reservation/copying
+if later address-space construction fails. Existing SMP/PCID limitations remain.
