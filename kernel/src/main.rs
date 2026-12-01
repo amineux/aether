@@ -6,6 +6,7 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 
 mod accel_boot;
+mod aspace_alloc;
 mod arch;
 mod console;
 mod completion_delivery;
@@ -111,6 +112,12 @@ pub extern "C" fn kmain() -> ! {
     nl();
 
     init::run_kernel_selfcheck();
+
+    if !crate::mm::paging::aspace_rollback_selfcheck() {
+        write_str("[mm] private aspace rollback selfcheck failed\r\n");
+        arch::exit_qemu(false);
+        arch::idle();
+    }
 
     match elfload::mount_boot_ramfs().and_then(|fs| {
         elfload::load_init(&fs).map(|init| {
