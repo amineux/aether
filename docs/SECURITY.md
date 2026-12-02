@@ -480,6 +480,31 @@ RISC-V/AArch64 additionally require the real missing-parent refusal to restore
 that count. Test roots are never installed or registered; existing boot protocols
 then exercise the normal public constructor.
 
-This fixes private page-table allocation failure, not destruction of active
-address spaces, user-thread reaping or rollback of ELF window reservation/copying
-if later address-space construction fails. Existing SMP/PCID limitations remain.
+This helper covers private page-table allocation failure. Destruction of active
+address spaces and user-thread reaping remain unsupported. The boot-image loader
+separately manages reservations and copy ordering, as described below. Existing
+SMP/PCID limitations remain.
+
+### Boot-image reservation and preparation failures
+
+ELF preflight is followed by an exclusive, bounded reservation of the complete
+image window under the frame-allocator lock. Every page must be managed and free;
+an occupied page, memory-map hole, clipped range or malformed bound refuses before
+changing any bitmap bit. This prevents the loader from overwriting an existing
+allocation and keeps page-table preparation out of the image's physical window.
+
+Only after address-space preparation succeeds does the loader zero/copy the image
+and commit its reservation. Preparation refusal drops the reservation guard and
+returns all claimed pages; it never invokes the image-copy callback. Existing
+private-table rollback handles partial table allocations independently. Successful
+loads retain the image reservation and root as before. The bitmap geometry is
+fixed throughout boot, and held image pages must not be freed by other code.
+
+Host tests exercise the exact reservation helper and the actual frame allocator/
+guard, including occupied/unmanaged refusals, allocator exclusion during preparation,
+rollback, copy ordering and commit. Each QEMU boot gate requires an injected
+preparation refusal through the real loader before its normal image load and an
+unchanged allocator frame count. The subsequent existing boot protocols validate
+successful loading. The guest refusal injects a None result at preparation, while
+the separate native constructor selfcheck exercises actual frame-allocation failures.
+This does not implement destruction of active address spaces or retired threads.

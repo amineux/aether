@@ -152,3 +152,34 @@ pub fn reserve_range(phys_start: u64, phys_end: u64) {
         addr += FRAME;
     }
 }
+
+/// Exclusive boot-image window. Uncommitted guards release only the pages
+/// they claimed; existing allocations/holes are refused before any mutation.
+pub struct ImageReservation {
+    claim: Option<crate::image_load::Reservation>,
+}
+
+impl ImageReservation {
+    pub fn commit(mut self) {
+        let _ = self.claim.take();
+    }
+}
+
+impl Drop for ImageReservation {
+    fn drop(&mut self) {
+        if let Some(claim) = self.claim.take() {
+            let mut a = ALLOC.lock();
+            let pages = claim.release(&mut a.bits);
+            a.used -= pages;
+        }
+    }
+}
+
+pub fn reserve_image_window(start: u64, end: u64) -> Option<ImageReservation> {
+    let mut a = ALLOC.lock();
+    let base = a.base;
+    let nframes = a.nframes;
+    let claim = crate::image_load::Reservation::claim(&mut a.bits, base, nframes, start, end)?;
+    a.used += claim.pages();
+    Some(ImageReservation { claim: Some(claim) })
+}

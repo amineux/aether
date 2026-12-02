@@ -15,6 +15,7 @@ mod dma_pins;
 mod elfload;
 mod endpoint_close;
 mod init;
+mod image_load;
 mod ipc_delivery;
 mod mm;
 mod page_transaction;
