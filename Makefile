@@ -550,6 +550,7 @@ qemu-ci: $(LOADER_ELF)
 	   && grep -qF "[mm] mmap rollback preserves mappings and frame count" $(BUILD)/qemu-serial.log \
 	   && grep -qF "[boot] ELF load preflight ok (native machine, file-backed entry, disjoint loads)" $(BUILD)/qemu-serial.log \
 	   && grep -qF "[mm] private aspace allocation rollback preserves frame count" $(BUILD)/qemu-serial.log \
+	   && grep -qF "[boot] ELF reservation rollback preserves frame count" $(BUILD)/qemu-serial.log \
 	   && test "$$(grep -cF "[sched] retired shared-root user thread" $(BUILD)/qemu-serial.log)" -ge 2 \
 	   && grep -qF "[accel] completion cached until wait" $(BUILD)/qemu-serial.log \
 	   && grep -qF "[accel] consumed completion for one blocked waiter" $(BUILD)/qemu-serial.log \
@@ -609,6 +610,7 @@ qemu-pcid-ci: $(LOADER_ELF)
 	   && grep -qF "[mm] mmap rollback preserves mappings and frame count" $(BUILD)/qemu-pcid-serial.log \
 	   && grep -qF "[boot] ELF load preflight ok (native machine, file-backed entry, disjoint loads)" $(BUILD)/qemu-pcid-serial.log \
 	   && grep -qF "[mm] private aspace allocation rollback preserves frame count" $(BUILD)/qemu-pcid-serial.log \
+	   && grep -qF "[boot] ELF reservation rollback preserves frame count" $(BUILD)/qemu-pcid-serial.log \
 	   && test "$$(grep -cF "[sched] retired shared-root user thread" $(BUILD)/qemu-pcid-serial.log)" -ge 2 \
 	   && grep -qF "[accel] completion cached until wait" $(BUILD)/qemu-pcid-serial.log \
 	   && grep -qF "[accel] consumed completion for one blocked waiter" $(BUILD)/qemu-pcid-serial.log \
@@ -681,6 +683,7 @@ qemu-nopcid-ci: $(LOADER_ELF)
 	   && grep -qF "[mm] mmap rollback preserves mappings and frame count" $(BUILD)/qemu-nopcid-serial.log \
 	   && grep -qF "[boot] ELF load preflight ok (native machine, file-backed entry, disjoint loads)" $(BUILD)/qemu-nopcid-serial.log \
 	   && grep -qF "[mm] private aspace allocation rollback preserves frame count" $(BUILD)/qemu-nopcid-serial.log \
+	   && grep -qF "[boot] ELF reservation rollback preserves frame count" $(BUILD)/qemu-nopcid-serial.log \
 	   && test "$$(grep -cF "[sched] retired shared-root user thread" $(BUILD)/qemu-nopcid-serial.log)" -ge 2 \
 	   && grep -qF "[accel] completion cached until wait" $(BUILD)/qemu-nopcid-serial.log \
 	   && grep -qF "[accel] consumed completion for one blocked waiter" $(BUILD)/qemu-nopcid-serial.log \
@@ -786,6 +789,7 @@ qemu-smp-ci: $(LOADER_ELF)
 	   && grep -qF "[mm] mmap rollback preserves mappings and frame count" $(BUILD)/smp-serial.log \
 	   && grep -qF "[boot] ELF load preflight ok (native machine, file-backed entry, disjoint loads)" $(BUILD)/smp-serial.log \
 	   && grep -qF "[mm] private aspace allocation rollback preserves frame count" $(BUILD)/smp-serial.log \
+	   && grep -qF "[boot] ELF reservation rollback preserves frame count" $(BUILD)/smp-serial.log \
 	   && test "$$(grep -cF "[sched] retired shared-root user thread" $(BUILD)/smp-serial.log)" -ge 2 \
 	   && grep -qF "[accel] completion cached until wait" $(BUILD)/smp-serial.log \
 	   && grep -qF "[accel] consumed completion for one blocked waiter" $(BUILD)/smp-serial.log \
@@ -854,6 +858,7 @@ qemu-blk-ci: $(LOADER_ELF) $(BOOTFS_IMG)
 	   && grep -qF "[mm] mmap rollback preserves mappings and frame count" $(BUILD)/qemu-blk-serial.log \
 	   && grep -qF "[boot] ELF load preflight ok (native machine, file-backed entry, disjoint loads)" $(BUILD)/qemu-blk-serial.log \
 	   && grep -qF "[mm] private aspace allocation rollback preserves frame count" $(BUILD)/qemu-blk-serial.log \
+	   && grep -qF "[boot] ELF reservation rollback preserves frame count" $(BUILD)/qemu-blk-serial.log \
 	   && test "$$(grep -cF "[sched] retired shared-root user thread" $(BUILD)/qemu-blk-serial.log)" -ge 2 \
 	   && grep -qF "[accel] completion cached until wait" $(BUILD)/qemu-blk-serial.log \
 	   && grep -qF "[accel] consumed completion for one blocked waiter" $(BUILD)/qemu-blk-serial.log \
@@ -971,6 +976,7 @@ qemu-riscv-ci: $(RV_ELF)
 	   && grep -qF "[mm] mmap rollback preserves mappings and frame count" $(BUILD)/riscv-serial.log \
 	   && grep -qF "[boot] ELF load preflight ok (native machine, file-backed entry, disjoint loads)" $(BUILD)/riscv-serial.log \
 	   && grep -qF "[mm] private aspace allocation rollback preserves frame count" $(BUILD)/riscv-serial.log \
+	   && grep -qF "[boot] ELF reservation rollback preserves frame count" $(BUILD)/riscv-serial.log \
 	   && test "$$(grep -cF "[sched] retired shared-root user thread" $(BUILD)/riscv-serial.log)" -ge 2 \
 	   && grep -qF "[accel] completion cached until wait" $(BUILD)/riscv-serial.log \
 	   && grep -qF "[accel] consumed completion for one blocked waiter" $(BUILD)/riscv-serial.log \
@@ -1066,6 +1072,7 @@ qemu-aarch64-ci: $(AA_ELF)
 	   && grep -qF "[mm] mmap rollback preserves mappings and frame count" $(BUILD)/aarch64-serial.log \
 	   && grep -qF "[boot] ELF load preflight ok (native machine, file-backed entry, disjoint loads)" $(BUILD)/aarch64-serial.log \
 	   && grep -qF "[mm] private aspace allocation rollback preserves frame count" $(BUILD)/aarch64-serial.log \
+	   && grep -qF "[boot] ELF reservation rollback preserves frame count" $(BUILD)/aarch64-serial.log \
 	   && test "$$(grep -cF "[sched] retired shared-root user thread" $(BUILD)/aarch64-serial.log)" -ge 2 \
 	   && grep -qF "[accel] completion cached until wait" $(BUILD)/aarch64-serial.log \
 	   && grep -qF "[accel] consumed completion for one blocked waiter" $(BUILD)/aarch64-serial.log \
