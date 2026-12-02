@@ -482,13 +482,15 @@ impl SoftChipletSync {
         if self.arrived[i] >= self.expected[i] {
             return Err(PartitionError::Unbound);
         }
-        self.arrived[i] += 1;
-        self.naive_package = self.naive_package.saturating_add(1);
-
+        // Record the label before counting the worker: a CCT refusal
+        // (CreditExhausted) must not consume the slot, or the last worker's
+        // package fence could never be issued.
         self.cct.note_chiplet(chiplet)?;
         if let Some(label) = write {
             self.cct.record(label, chiplet)?;
         }
+        self.arrived[i] += 1;
+        self.naive_package = self.naive_package.saturating_add(1);
 
         // Free scopes (Chiplet + Wave/Cu aliases) share one chiplet timeline.
         let local = SyncScope::Chiplet;
@@ -843,7 +845,6 @@ pub fn run_softcct_incorrect_elision_demo() -> SoftCctIncorrectElisionReport {
     }
 }
 
-
 /// Host red-team report for SoftCCT CCT-slot CreditExhausted refuse.
 ///
 /// Sell line `[redteam] attack=softcct-credit-exhausted` — existing
@@ -877,9 +878,8 @@ pub fn run_softcct_credit_exhausted_demo() -> SoftCctCreditExhaustedReport {
     for i in 0..MAX_CCT_ENTRIES {
         fill_ok &= table.record(BufferLabel(i as u32 + 1), writer).is_ok();
     }
-    let exhausted =
-        table.record(BufferLabel(MAX_CCT_ENTRIES as u32 + 1), ChipletId(1))
-            == Err(PartitionError::CreditExhausted);
+    let exhausted = table.record(BufferLabel(MAX_CCT_ENTRIES as u32 + 1), ChipletId(1))
+        == Err(PartitionError::CreditExhausted);
     // Existing label update does not need a new slot.
     let update_ok = table.record(BufferLabel(1), ChipletId(1)).is_ok()
         && table.last_writer(BufferLabel(1)) == Some(ChipletId(1));
@@ -919,15 +919,13 @@ pub fn run_chipsync_unbound_demo() -> ChipsyncUnboundReport {
     let expect_ok = s.expect(ChipletId(0), 1).is_ok();
     let first = s.arrive(ChipletId(0), None);
     let first_ok = expect_ok && first.is_ok();
-    let second_unbound =
-        s.arrive(ChipletId(0), None) == Err(PartitionError::Unbound);
+    let second_unbound = s.arrive(ChipletId(0), None) == Err(PartitionError::Unbound);
 
     ChipsyncUnboundReport {
         first_ok,
         second_unbound,
     }
 }
-
 
 #[cfg(test)]
 mod tests {
@@ -970,10 +968,7 @@ mod tests {
             let id = FenceId(s.timeline(SyncScope::Chiplet).retired());
             assert!(s.wait_seq(SyncScope::Chiplet, id).unwrap().completed);
             // Alias scopes share the chiplet timeline index.
-            assert_eq!(
-                s.timeline(scope).id(),
-                s.timeline(SyncScope::Chiplet).id()
-            );
+            assert_eq!(s.timeline(scope).id(), s.timeline(SyncScope::Chiplet).id());
         }
     }
 
@@ -1213,5 +1208,256 @@ mod tests {
         assert!(s.softcct().is_noop());
         assert!(!s.noi().enabled());
         assert_eq!(s.advertised_is_milli(crate::types::TenantId(1)), None);
+    }
+
+    #[test]
+    fn scope_decode_refuses_unknown_wire_values_and_package_costs_one() {
+        for v in 4..=u8::MAX {
+            assert_eq!(SyncScope::from_u8(v), None, "wire value {v}");
+        }
+        assert_eq!(SyncScope::Package.name(), "package");
+        assert_eq!(SyncScope::Package.naive_package_cost(), 1);
+        assert!(SyncScope::Chiplet < SyncScope::Package);
+        // Fresh object: no naive baseline, so neither ratio claim holds.
+        let s = SoftChipletSync::new(PartitionId(1));
+        assert!(!s.package_lt_naive());
+        assert!(!s.cct_lt_broadcast());
+    }
+
+    #[test]
+    fn note_dispatches_write_read_and_bare_jobs() {
+        let a = ChipletId(0);
+        let buf = BufferLabel(11);
+        let mut s = SoftChipletSync::new(PartitionId(1));
+        s.open(SyncScope::Chiplet);
+        s.expect(a, 3).unwrap();
+        // note() adopts the job's scope.
+        let w = ScopedWork {
+            scope: SyncScope::Package,
+            write: Some(buf),
+            read: None,
+        };
+        assert_eq!(s.note(a, w).unwrap(), SignalKind::ChipletLocal);
+        assert_eq!(s.scope(), SyncScope::Package);
+        assert_eq!(s.cct().last_writer(buf), Some(a));
+        // Bare job (no labels) is still a worker arrive.
+        let bare = ScopedWork {
+            scope: SyncScope::Package,
+            write: None,
+            read: None,
+        };
+        assert_eq!(s.note(a, bare).unwrap(), SignalKind::ChipletLocal);
+        assert_eq!(s.naive_package_fences(), 2);
+        // Read-only job waits without consuming a worker slot.
+        let r = ScopedWork {
+            scope: SyncScope::Package,
+            write: None,
+            read: Some(buf),
+        };
+        assert_eq!(s.note(a, r).unwrap(), SignalKind::ChipletLocal);
+        assert_eq!(s.naive_package_fences(), 2);
+        // Write+read: the third (last) worker fences, then the wait observes it.
+        let rw = ScopedWork {
+            scope: SyncScope::Package,
+            write: Some(buf),
+            read: Some(buf),
+        };
+        assert_eq!(s.note(a, rw).unwrap(), SignalKind::ChipletLocal);
+        assert_eq!(s.package_fences(), 1);
+        assert_eq!(s.naive_package_fences(), 3);
+        assert_eq!(s.arrive(a, None).unwrap_err(), PartitionError::Unbound);
+    }
+
+    #[test]
+    fn open_resets_event_counters_but_cct_rows_persist() {
+        let (a, b, buf) = (ChipletId(0), ChipletId(1), BufferLabel(4));
+        let mut s = SoftChipletSync::new(PartitionId(1));
+        s.enable_cct(true);
+        s.open(SyncScope::Package);
+        s.expect(a, 1).unwrap();
+        s.expect(b, 1).unwrap();
+        assert_eq!(
+            s.arrive(a, Some(buf)).unwrap().kind,
+            SignalKind::PendingPackage
+        );
+        assert_eq!(s.wait(a, Some(buf)).unwrap(), SignalKind::Elided);
+        assert_eq!(s.softcct().package_width(), 2);
+
+        s.open(SyncScope::Chiplet);
+        assert_eq!(s.scope(), SyncScope::Chiplet);
+        assert_eq!(s.package_fences(), 0);
+        assert_eq!(s.naive_package_fences(), 0);
+        assert_eq!(s.elided(), 0);
+        assert_eq!(s.broadcast_package_fences(), 0);
+        assert_eq!(s.softcct().package_width(), 0);
+        assert!(s.softcct().is_noop());
+        assert!(s.cct_enabled());
+        // The CP table survives the event boundary...
+        assert_eq!(s.cct().last_writer(buf), Some(a));
+        // ...but a fresh single-chiplet event cannot elide on it, and the
+        // dropped pending fence from the old event is not replayed.
+        assert!(!s.softcct().should_elide(buf, a));
+        assert_eq!(s.wait(a, Some(buf)).unwrap(), SignalKind::ChipletLocal);
+        assert_eq!(s.package_fences(), 0);
+        assert_eq!(s.broadcast_package_fences(), 1);
+        // Worker slots were reset: chiplet a may arrive again.
+        assert!(s.arrive(a, None).is_ok());
+    }
+
+    #[test]
+    fn deferred_package_fence_is_issued_once_then_observed_by_later_cross_waits() {
+        let (a, b, buf) = (ChipletId(0), ChipletId(1), BufferLabel(8));
+        let mut s = SoftChipletSync::new(PartitionId(1));
+        s.enable_cct(true);
+        s.open(SyncScope::Package);
+        s.expect(a, 2).unwrap();
+        s.expect(b, 1).unwrap();
+        s.arrive(a, Some(buf)).unwrap();
+        assert_eq!(
+            s.arrive(a, Some(buf)).unwrap().kind,
+            SignalKind::PendingPackage
+        );
+        let pkg = s.timeline(SyncScope::Package).retired();
+        // Same-chiplet elide keeps the writer's fence pending.
+        assert_eq!(s.wait(a, Some(buf)).unwrap(), SignalKind::Elided);
+        assert_eq!(s.timeline(SyncScope::Package).retired(), pkg);
+        // First cross-chiplet wait issues the deferred fence.
+        assert_eq!(s.wait(b, Some(buf)).unwrap(), SignalKind::PackageFence);
+        assert_eq!(s.package_fences(), 1);
+        assert_eq!(s.timeline(SyncScope::Package).retired(), pkg + 1);
+        // Later cross waits observe it (package pulse) without re-counting.
+        assert_eq!(s.wait(b, Some(buf)).unwrap(), SignalKind::PackageFence);
+        assert_eq!(s.package_fences(), 1);
+        assert_eq!(s.timeline(SyncScope::Package).retired(), pkg + 2);
+        // Unlabeled wait with nothing pending is chiplet-local and not a
+        // broadcast-baseline consume.
+        assert_eq!(s.wait(b, None).unwrap(), SignalKind::ChipletLocal);
+        assert_eq!(s.broadcast_package_fences(), 3);
+        assert_eq!(s.elided(), 1);
+    }
+
+    #[test]
+    fn unlabeled_wait_flushes_pending_and_cct_off_never_counts_broadcast() {
+        let a = ChipletId(3);
+        let mut on = SoftChipletSync::new(PartitionId(1));
+        on.enable_cct(true);
+        on.open(SyncScope::Package);
+        assert_eq!(on.arrive(a, None).unwrap().kind, SignalKind::PendingPackage);
+        assert_eq!(on.package_fences(), 0);
+        assert_eq!(on.wait(a, None).unwrap(), SignalKind::PackageFence);
+        assert_eq!(on.package_fences(), 1);
+        assert_eq!(on.broadcast_package_fences(), 0);
+        // Pending is consumed: a second wait does not issue again.
+        assert_eq!(on.wait(a, None).unwrap(), SignalKind::ChipletLocal);
+        assert_eq!(on.package_fences(), 1);
+
+        let mut off = SoftChipletSync::new(PartitionId(1));
+        off.open(SyncScope::Package);
+        assert_eq!(
+            off.arrive(a, Some(BufferLabel(1))).unwrap().kind,
+            SignalKind::PackageFence
+        );
+        // CCT off: a cross-chiplet consume still observes the package fence
+        // (without re-counting it); a same-chiplet one stays local.
+        assert_eq!(
+            off.wait(ChipletId(4), Some(BufferLabel(1))).unwrap(),
+            SignalKind::PackageFence
+        );
+        assert_eq!(
+            off.wait(a, Some(BufferLabel(1))).unwrap(),
+            SignalKind::ChipletLocal
+        );
+        assert_eq!(off.broadcast_package_fences(), 0);
+        assert_eq!(off.elided(), 0);
+        assert_eq!(off.package_fences(), 1);
+    }
+
+    #[test]
+    fn out_of_range_chiplet_refused_everywhere_without_side_effects() {
+        let edge = ChipletId((MAX_SYNC_CHIPLETS - 1) as u8);
+        let over = ChipletId(MAX_SYNC_CHIPLETS as u8);
+        let mut s = SoftChipletSync::new(PartitionId(1));
+        s.enable_cct(true);
+        s.open(SyncScope::Package);
+        assert_eq!(
+            s.arrive(over, None).unwrap_err(),
+            PartitionError::OutsideSlice
+        );
+        assert_eq!(
+            s.wait(over, None).unwrap_err(),
+            PartitionError::OutsideSlice
+        );
+        assert_eq!(s.expect(over, 1).unwrap_err(), PartitionError::OutsideSlice);
+        assert_eq!(s.naive_package_fences(), 0);
+        assert_eq!(s.softcct().package_width(), 0);
+        assert_eq!(s.timeline(SyncScope::Chiplet).retired(), 0);
+        // The highest in-range chiplet uses the top `seen` bit.
+        s.expect(edge, 1).unwrap();
+        assert_eq!(s.softcct().package_width(), 1);
+        assert!(s.arrive(edge, Some(BufferLabel(2))).is_ok());
+        // expect(0) does not mark a chiplet as participating.
+        s.expect(ChipletId(0), 0).unwrap();
+        assert_eq!(s.softcct().package_width(), 1);
+
+        let mut cct = SoftCct::new();
+        assert_eq!(
+            cct.record(BufferLabel(1), over).unwrap_err(),
+            PartitionError::OutsideSlice
+        );
+        assert_eq!(cct.last_writer(BufferLabel(1)), None);
+        assert_eq!(cct.package_width(), 0);
+    }
+
+    #[test]
+    fn cct_clear_frees_slots_and_clear_event_keeps_rows() {
+        let mut cct = SoftCct::new();
+        for i in 0..MAX_CCT_ENTRIES {
+            cct.record(BufferLabel(i as u32 + 100), ChipletId((i % 2) as u8))
+                .unwrap();
+        }
+        assert_eq!(
+            cct.record(BufferLabel(1), ChipletId(0)).unwrap_err(),
+            PartitionError::CreditExhausted
+        );
+        assert_eq!(cct.package_width(), 2);
+        assert!(cct.should_elide(BufferLabel(101), ChipletId(1)));
+        cct.clear_event();
+        assert_eq!(cct.package_width(), 0);
+        assert_eq!(cct.last_writer(BufferLabel(101)), Some(ChipletId(1)));
+        assert!(!cct.should_elide(BufferLabel(101), ChipletId(1)));
+        // Still full after clear_event: rows persist.
+        assert_eq!(
+            cct.record(BufferLabel(1), ChipletId(0)).unwrap_err(),
+            PartitionError::CreditExhausted
+        );
+        cct.clear();
+        assert_eq!(cct.last_writer(BufferLabel(101)), None);
+        assert!(cct.record(BufferLabel(1), ChipletId(0)).is_ok());
+        // Label 0 is a valid label, distinct from an unused zeroed slot.
+        let t = ChipletCoherenceTable::default();
+        assert_eq!(t.last_writer(BufferLabel(0)), None);
+        assert!(!t.incorrect_elide(BufferLabel(0)));
+    }
+
+    #[test]
+    fn arrive_refused_by_full_cct_does_not_consume_the_worker_slot() {
+        let a = ChipletId(0);
+        let mut s = SoftChipletSync::new(PartitionId(1));
+        s.open(SyncScope::Package);
+        s.expect(a, MAX_CCT_ENTRIES as u32 + 1).unwrap();
+        for i in 0..MAX_CCT_ENTRIES {
+            assert!(s.arrive(a, Some(BufferLabel(i as u32 + 1))).is_ok());
+        }
+        // The last worker writes a new label into a full table: refused.
+        let refused = s.arrive(a, Some(BufferLabel(999)));
+        assert_eq!(refused.unwrap_err(), PartitionError::CreditExhausted);
+        assert_eq!(s.naive_package_fences(), MAX_CCT_ENTRIES as u32);
+        assert_eq!(s.package_fences(), 0);
+        // Retrying the same worker with a known label completes the event
+        // and issues the package fence instead of being refused as Unbound.
+        let f = s.arrive(a, Some(BufferLabel(1))).unwrap();
+        assert_eq!(f.kind, SignalKind::PackageFence);
+        assert_eq!(s.package_fences(), 1);
+        assert_eq!(s.naive_package_fences(), MAX_CCT_ENTRIES as u32 + 1);
     }
 }
