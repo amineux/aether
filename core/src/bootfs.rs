@@ -104,7 +104,11 @@ pub fn parse_bootfs(image: &[u8]) -> Result<BootFs<'_>, BootFsError> {
         return Err(BootFsError::TooMany);
     }
     let dir_end = BOOTFS_HDR
-        .checked_add(nfiles.checked_mul(BOOTFS_ENT).ok_or(BootFsError::Truncated)?)
+        .checked_add(
+            nfiles
+                .checked_mul(BOOTFS_ENT)
+                .ok_or(BootFsError::Truncated)?,
+        )
         .ok_or(BootFsError::Truncated)?;
     if image.len() < dir_end {
         return Err(BootFsError::Truncated);
@@ -119,7 +123,8 @@ pub fn parse_bootfs(image: &[u8]) -> Result<BootFs<'_>, BootFsError> {
         if !valid_name(&raw_name[..name_len]) || raw_name[name_len..].iter().any(|&b| b != 0) {
             return Err(BootFsError::BadEntry);
         }
-        let name = core::str::from_utf8(&raw_name[..name_len]).map_err(|_| BootFsError::BadEntry)?;
+        let name =
+            core::str::from_utf8(&raw_name[..name_len]).map_err(|_| BootFsError::BadEntry)?;
         let off = u32::from_le_bytes(image[e + 16..e + 20].try_into().unwrap()) as usize;
         let size = u32::from_le_bytes(image[e + 20..e + 24].try_into().unwrap()) as usize;
         let end = off.checked_add(size).ok_or(BootFsError::BadEntry)?;
@@ -162,9 +167,7 @@ pub fn pack_bootfs(files: &[(&str, &[u8])], out: &mut [u8]) -> Result<usize, Boo
             return Err(BootFsError::BadEntry);
         }
         u32::try_from(data.len()).map_err(|_| BootFsError::NoRoom)?;
-        cursor = cursor
-            .checked_add(data.len())
-            .ok_or(BootFsError::NoRoom)?;
+        cursor = cursor.checked_add(data.len()).ok_or(BootFsError::NoRoom)?;
         u32::try_from(cursor).map_err(|_| BootFsError::NoRoom)?;
     }
     let padded = cursor
@@ -194,7 +197,9 @@ pub fn pack_bootfs(files: &[(&str, &[u8])], out: &mut [u8]) -> Result<usize, Boo
 fn valid_name(name: &[u8]) -> bool {
     (2..=BOOTFS_NAME).contains(&name.len())
         && name[0] == b'/'
-        && name[1..].iter().all(|b| b.is_ascii_alphanumeric() || matches!(*b, b'.' | b'_' | b'-'))
+        && name[1..]
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(*b, b'.' | b'_' | b'-'))
 }
 
 fn ranges_overlap(a0: usize, a1: usize, b0: usize, b1: usize) -> bool {
@@ -285,26 +290,46 @@ mod tests {
         let n = pack_bootfs(&[(INIT_PATH, b"a"), (PROBE_PATH, b"b")], &mut img).unwrap();
         let name = img[BOOTFS_HDR..BOOTFS_HDR + BOOTFS_NAME].to_vec();
         img[BOOTFS_HDR + BOOTFS_ENT..BOOTFS_HDR + BOOTFS_ENT + BOOTFS_NAME].copy_from_slice(&name);
-        assert_eq!(
-            parse_bootfs(&img[..n]).unwrap_err(),
-            BootFsError::BadEntry
-        );
+        assert_eq!(parse_bootfs(&img[..n]).unwrap_err(), BootFsError::BadEntry);
     }
 
     #[test]
     fn pack_refusals_leave_every_output_byte_unchanged() {
         let mut img = [0xa5; 512];
-        for bad in ["bad", "/", "/bad/name", "/bad name", "/bad\0tail", "/é", "/0123456789abcdef"] {
-            assert_eq!(pack_bootfs(&[(INIT_PATH, b"ok"), (bad, b"bad")], &mut img), Err(BootFsError::BadEntry));
+        for bad in [
+            "bad",
+            "/",
+            "/bad/name",
+            "/bad name",
+            "/bad\0tail",
+            "/é",
+            "/0123456789abcdef",
+        ] {
+            assert_eq!(
+                pack_bootfs(&[(INIT_PATH, b"ok"), (bad, b"bad")], &mut img),
+                Err(BootFsError::BadEntry)
+            );
             assert_eq!(img, [0xa5; 512]);
         }
-        assert_eq!(pack_bootfs(&[(INIT_PATH, b"a"), (INIT_PATH, b"b")], &mut img), Err(BootFsError::BadEntry));
+        assert_eq!(
+            pack_bootfs(&[(INIT_PATH, b"a"), (INIT_PATH, b"b")], &mut img),
+            Err(BootFsError::BadEntry)
+        );
         assert_eq!(img, [0xa5; 512]);
-        assert_eq!(pack_bootfs(&[(INIT_PATH, &[0; 512])], &mut img), Err(BootFsError::NoRoom));
+        assert_eq!(
+            pack_bootfs(&[(INIT_PATH, &[0; 512])], &mut img),
+            Err(BootFsError::NoRoom)
+        );
         assert_eq!(img, [0xa5; 512]);
         assert_eq!(pack_bootfs(&[], &mut img), Err(BootFsError::Empty));
         assert_eq!(img, [0xa5; 512]);
-        assert_eq!(pack_bootfs(&[(INIT_PATH, b"x".as_slice()); BOOTFS_MAX_FILES + 1], &mut img), Err(BootFsError::TooMany));
+        assert_eq!(
+            pack_bootfs(
+                &[(INIT_PATH, b"x".as_slice()); BOOTFS_MAX_FILES + 1],
+                &mut img
+            ),
+            Err(BootFsError::TooMany)
+        );
         assert_eq!(img, [0xa5; 512]);
     }
 
@@ -324,7 +349,10 @@ mod tests {
         let mut img = [0; 512];
         for name in ["/0123456789abcde", "/A_z-9.bin"] {
             let n = pack_bootfs(&[(name, b"payload")], &mut img).unwrap();
-            assert_eq!(parse_bootfs(&img[..n]).unwrap().get(name), Some(b"payload".as_slice()));
+            assert_eq!(
+                parse_bootfs(&img[..n]).unwrap().get(name),
+                Some(b"payload".as_slice())
+            );
         }
     }
 
@@ -333,7 +361,10 @@ mod tests {
         // Same independent byte assertions as scripts/test_mkbootfs.py.
         // Keep the frozen producer contract aligned without a new dependency.
         let mut img = [0xa5; 512];
-        assert_eq!(pack_bootfs(&[(INIT_PATH, b"abc"), (PROBE_PATH, b"defg")], &mut img), Ok(512));
+        assert_eq!(
+            pack_bootfs(&[(INIT_PATH, b"abc"), (PROBE_PATH, b"defg")], &mut img),
+            Ok(512)
+        );
         assert_eq!(&img[..8], &BOOTFS_MAGIC);
         assert_eq!(&img[8..16], &[2, 0, 0, 0, 0, 0, 0, 0]);
         assert_eq!(&img[16..32], b"/init\0\0\0\0\0\0\0\0\0\0\0");
@@ -342,6 +373,152 @@ mod tests {
         assert_eq!(&img[56..64], &[67, 0, 0, 0, 4, 0, 0, 0]);
         assert_eq!(&img[64..71], b"abcdefg");
         assert!(img[71..].iter().all(|&b| b == 0));
+    }
+
+    fn entry(img: &mut [u8], i: usize, name: &[u8], off: u32, size: u32) {
+        let e = BOOTFS_HDR + i * BOOTFS_ENT;
+        img[e..e + BOOTFS_NAME].fill(0);
+        img[e..e + name.len()].copy_from_slice(name);
+        img[e + 16..e + 20].copy_from_slice(&off.to_le_bytes());
+        img[e + 20..e + 24].copy_from_slice(&size.to_le_bytes());
+    }
+
+    fn header(img: &mut [u8], nfiles: u32) {
+        img[..8].copy_from_slice(&BOOTFS_MAGIC);
+        img[8..12].copy_from_slice(&nfiles.to_le_bytes());
+        img[12..16].fill(0);
+    }
+
+    #[test]
+    fn parser_refuses_overlapping_payloads_but_admits_adjacent_ones() {
+        // Directory for two files ends at 16 + 2 * 24 = 64.
+        let mut img = [0u8; 128];
+        header(&mut img, 2);
+        entry(&mut img, 0, b"/init", 64, 8);
+        entry(&mut img, 1, b"/probe", 71, 8);
+        assert_eq!(parse_bootfs(&img).unwrap_err(), BootFsError::BadEntry);
+        // Same pair in the other directory order is refused too.
+        entry(&mut img, 0, b"/probe", 71, 8);
+        entry(&mut img, 1, b"/init", 64, 8);
+        assert_eq!(parse_bootfs(&img).unwrap_err(), BootFsError::BadEntry);
+        // Touching end-to-start is not an overlap.
+        entry(&mut img, 1, b"/init", 71, 8);
+        entry(&mut img, 0, b"/probe", 64, 7);
+        let fs_img = parse_bootfs(&img).unwrap();
+        assert_eq!(fs_img.get(PROBE_PATH).unwrap().len(), 7);
+        assert_eq!(fs_img.get(INIT_PATH).unwrap().len(), 8);
+    }
+
+    #[test]
+    fn parser_refuses_payload_starting_inside_the_directory() {
+        let mut img = [0u8; 128];
+        header(&mut img, 1);
+        // dir_end = 40: a payload at 39 would alias the last entry byte.
+        entry(&mut img, 0, b"/init", 39, 4);
+        assert_eq!(parse_bootfs(&img).unwrap_err(), BootFsError::BadEntry);
+        entry(&mut img, 0, b"/init", 0, 4);
+        assert_eq!(parse_bootfs(&img).unwrap_err(), BootFsError::BadEntry);
+        entry(&mut img, 0, b"/init", 40, 4);
+        assert_eq!(
+            parse_bootfs(&img).unwrap().get(INIT_PATH),
+            Some(&img[40..44])
+        );
+    }
+
+    #[test]
+    fn parser_refuses_payload_ending_past_a_truncated_image() {
+        let mut img = [0u8; 512];
+        pack_bootfs(&[(INIT_PATH, b"0123456789")], &mut img).unwrap();
+        // Payload is img[40..50]; a copy cut at 49 bytes loses its last byte.
+        assert_eq!(parse_bootfs(&img[..49]).unwrap_err(), BootFsError::BadEntry);
+        assert_eq!(
+            parse_bootfs(&img[..50]).unwrap().get(INIT_PATH),
+            Some(b"0123456789".as_slice())
+        );
+        // A cut inside the directory is Truncated, not BadEntry.
+        let mut two = [0u8; 512];
+        pack_bootfs(&[(INIT_PATH, b"a"), (PROBE_PATH, b"b")], &mut two).unwrap();
+        assert_eq!(
+            parse_bootfs(&two[..63]).unwrap_err(),
+            BootFsError::Truncated
+        );
+    }
+
+    #[test]
+    fn seed_without_init_is_not_found_and_seeds_nothing() {
+        let mut img = [0u8; 512];
+        let n = pack_bootfs(&[(PROBE_PATH, b"probe-only")], &mut img).unwrap();
+        let fs_img = parse_bootfs(&img[..n]).unwrap();
+        assert_eq!(fs_img.get(INIT_PATH), None);
+        let mut ram = RamFs::new();
+        assert_eq!(fs_img.seed_ramfs(&mut ram), Err(RamFsError::NotFound));
+        assert!(ram.is_empty());
+        assert!(!ram.contains(PROBE_PATH));
+    }
+
+    #[test]
+    fn max_files_roundtrip_in_directory_order() {
+        let names = [
+            "/init", "/probe", "/a", "/b", "/c.bin", "/d_e", "/f-g", "/Z9",
+        ];
+        let mut files = [("", b"".as_slice()); BOOTFS_MAX_FILES];
+        for (i, name) in names.iter().enumerate() {
+            files[i] = (name, &b"01234567"[..=i]);
+        }
+        let mut img = [0u8; 512];
+        let n = pack_bootfs(&files, &mut img).unwrap();
+        let fs_img = parse_bootfs(&img[..n]).unwrap();
+        assert_eq!(fs_img.len(), BOOTFS_MAX_FILES);
+        assert!(!fs_img.is_empty());
+        for (i, f) in fs_img.iter().enumerate() {
+            assert_eq!(f.name, names[i]);
+            assert_eq!(f.data.len(), i + 1);
+        }
+        assert_eq!(fs_img.get("/missing"), None);
+        let mut ram = RamFs::new();
+        assert_eq!(fs_img.seed_ramfs(&mut ram), Ok(2));
+        assert!(!ram.contains("/a"), "only /init and /probe are seeded");
+    }
+
+    #[test]
+    fn pack_pads_to_whole_sectors_and_refuses_one_byte_short() {
+        // Header + one entry = 40 bytes; 472-byte payload ends exactly at 512.
+        let exact = [7u8; 472];
+        let mut img = [0xa5u8; 1024];
+        assert_eq!(pack_bootfs(&[(INIT_PATH, &exact)], &mut img), Ok(512));
+        assert!(
+            img[512..].iter().all(|&b| b == 0xa5),
+            "bytes past the image untouched"
+        );
+
+        // One more byte spills into a second sector, zero-padded.
+        let spill = [7u8; 473];
+        assert_eq!(pack_bootfs(&[(INIT_PATH, &spill)], &mut img), Ok(1024));
+        assert!(img[513..1024].iter().all(|&b| b == 0));
+        assert_eq!(
+            parse_bootfs(&img).unwrap().get(INIT_PATH),
+            Some(spill.as_slice())
+        );
+
+        let mut short = [0xa5u8; 1023];
+        assert_eq!(
+            pack_bootfs(&[(INIT_PATH, &spill)], &mut short),
+            Err(BootFsError::NoRoom)
+        );
+        assert!(short.iter().all(|&b| b == 0xa5));
+    }
+
+    #[test]
+    fn zero_length_files_roundtrip_and_seed() {
+        let mut img = [0u8; 512];
+        let n = pack_bootfs(&[(INIT_PATH, b""), (PROBE_PATH, b"")], &mut img).unwrap();
+        assert_eq!(n, 512);
+        let fs_img = parse_bootfs(&img[..n]).unwrap();
+        assert_eq!(fs_img.get(INIT_PATH), Some(b"".as_slice()));
+        assert_eq!(fs_img.get(PROBE_PATH), Some(b"".as_slice()));
+        let mut ram = RamFs::new();
+        assert_eq!(fs_img.seed_ramfs(&mut ram), Ok(2));
+        assert_eq!(ram.bytes(INIT_PATH), Ok(b"".as_slice()));
     }
 
     #[test]
