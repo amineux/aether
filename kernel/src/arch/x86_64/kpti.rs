@@ -56,6 +56,7 @@ extern "C" {
     fn kpti_iret_user();
     fn kpti_isr_generic();
     fn kpti_isr_0();
+    fn kpti_isr_6();
     fn kpti_isr_8();
     fn kpti_isr_13();
     fn kpti_isr_14();
@@ -217,6 +218,9 @@ fn install_identity_idt() {
         write_idt_gate(i, generic, false);
     }
     write_idt_gate(0, tramp_pa(kpti_isr_0), true);
+    // Preserve #UD's vector instead of the generic stub's 0xFF sentinel.
+    // Keep IRQs masked while the fault path may retire and switch tasks.
+    write_idt_gate(6, tramp_pa(kpti_isr_6), false);
     write_idt_gate(8, tramp_pa(kpti_isr_8), true);
     write_idt_gate(13, tramp_pa(kpti_isr_13), true);
     write_idt_gate(14, tramp_pa(kpti_isr_14), true);
@@ -325,6 +329,12 @@ global_asm!(
     kpti_isr_0:
         push 0
         push 0
+        KPTI_ISR_ENTER
+
+    .global kpti_isr_6
+    kpti_isr_6:
+        push 0
+        push 6
         KPTI_ISR_ENTER
 
     .global kpti_isr_8

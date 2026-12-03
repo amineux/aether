@@ -109,6 +109,12 @@ pub extern "C" fn trap_dispatch(frame: &mut InterruptFrame) {
         crate::syscall::from_user_trap(frame);
         return;
     }
+    if crate::user_fault::aarch64(frame.spsr, esr)
+        && crate::task::exit_user_thread(frame, 256)
+    {
+        crate::console::write_str("[fault] retired user illegal-instruction thread\r\n");
+        return;
+    }
     crate::console::write_str("[fault] esr=");
     crate::console::write_hex(esr);
     crate::console::write_str(" ec=");

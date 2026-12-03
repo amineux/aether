@@ -377,6 +377,48 @@ extern "C" fn exiting_thread(tid: u64) -> ! {
     }
 }
 
+static mut FAULT_STACK: ChildStack = ChildStack([0; 8192]);
+static FAULT_STARTED: AtomicU64 = AtomicU64::new(0);
+static FAULT_RETURNED: AtomicU64 = AtomicU64::new(0);
+
+extern "C" fn faulting_thread(tid: u64) -> ! {
+    FAULT_STARTED.store(tid, Ordering::Release);
+    // SAFETY: Deliberately fault in this test clone. The kernel must retire
+    // it, leaving the parent and shared resources alive; no stack is modified.
+    unsafe {
+        #[cfg(target_arch = "x86_64")]
+        core::arch::asm!("ud2", options(nostack));
+        #[cfg(target_arch = "riscv64")]
+        core::arch::asm!(".word 0", options(nostack));
+        #[cfg(target_arch = "aarch64")]
+        core::arch::asm!("udf #0", options(nostack));
+    }
+    FAULT_RETURNED.store(1, Ordering::Release);
+    loop {
+        yield_now();
+    }
+}
+
+fn user_fault_probe() -> bool {
+    let top = (core::ptr::addr_of_mut!(FAULT_STACK) as *mut u8)
+        .wrapping_add(core::mem::size_of::<ChildStack>()) as u64;
+    let tid = sys(SYS_CLONE, faulting_thread as usize as u64, top, 0);
+    if tid <= 0 {
+        return false;
+    }
+    for _ in 0..32 {
+        yield_now();
+    }
+    if FAULT_STARTED.load(Ordering::Acquire) != tid as u64
+        || FAULT_RETURNED.load(Ordering::Acquire) != 0
+        || sys(SYS_THREAD_EXIT, 0, 0, 0) != -4
+    {
+        return false;
+    }
+    debug_print(b"[init] illegal-instruction clone retired; parent alive\r\n");
+    true
+}
+
 fn clone_mapping_probe() -> bool {
     use aether_core::sysnr::{
         USER_AA_IMAGE_BASE, USER_AA_IMAGE_END, USER_IMAGE_BASE, USER_IMAGE_END, USER_PROBE_BASE,
@@ -644,6 +686,10 @@ pub extern "C" fn _start() -> ! {
     }
     if !thread_exit_probe() {
         debug_print(b"[init] thread exit FAIL\r\n");
+        exit(1);
+    }
+    if !user_fault_probe() {
+        debug_print(b"[init] user fault containment FAIL\r\n");
         exit(1);
     }
     if !spawn_user_thread() {

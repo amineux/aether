@@ -62,6 +62,7 @@ fn set_gate(vec: usize, handler: unsafe extern "C" fn(), trap: bool) {
 
 extern "C" {
     fn isr_stub_0();
+    fn isr_stub_6();
     fn isr_stub_8();
     fn isr_stub_13();
     fn isr_stub_14();
@@ -87,6 +88,7 @@ pub fn init() {
         set_gate(i, isr_stub_generic, false);
     }
     set_gate(0, isr_stub_0, true);
+    set_gate(6, isr_stub_6, false);
     set_gate(8, isr_stub_8, true);
     set_gate(13, isr_stub_13, true);
     set_gate(14, isr_stub_14, true);
@@ -214,6 +216,12 @@ pub extern "C" fn isr_dispatch(frame: &mut InterruptFrame) {
                 return;
             }
             FAULTS.fetch_add(1, Ordering::Relaxed);
+            if crate::user_fault::x86(frame.cs, frame.vec)
+                && crate::task::exit_user_thread(frame, 256)
+            {
+                crate::console::write_str("[fault] retired user illegal-instruction thread\r\n");
+                return;
+            }
             crate::console::write_str("[fault] vec=");
             crate::console::write_u64(frame.vec);
             crate::console::write_str(" err=");
@@ -291,6 +299,12 @@ global_asm!(
     isr_stub_0:
         push 0
         push 0
+        jmp isr_common
+
+    .global isr_stub_6
+    isr_stub_6:
+        push 0
+        push 6
         jmp isr_common
 
     .global isr_stub_8
