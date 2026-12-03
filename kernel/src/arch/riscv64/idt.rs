@@ -107,6 +107,12 @@ pub extern "C" fn trap_dispatch(frame: &mut InterruptFrame) {
         return;
     }
     if !interrupt {
+        if crate::user_fault::riscv(frame.sstatus, frame.scause)
+            && crate::task::exit_user_thread(frame, 256)
+        {
+            crate::console::write_str("[fault] retired user illegal-instruction thread\r\n");
+            return;
+        }
         crate::console::write_str("[fault] scause=");
         crate::console::write_hex(frame.scause);
         crate::console::write_str(" sepc=");

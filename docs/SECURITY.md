@@ -508,3 +508,25 @@ unchanged allocator frame count. The subsequent existing boot protocols validate
 successful loading. The guest refusal injects a None result at preparation, while
 the separate native constructor selfcheck exercises actual frame-allocation failures.
 This does not implement destruction of active address spaces or retired threads.
+
+### Shared-root illegal-instruction containment
+
+Native trap handlers can retire a user clone that executes an illegal instruction
+through the existing shared-root thread retirement path: x86 ring-3 #UD (vector 6),
+RISC-V U-mode illegal instruction (scause 2, SPP clear), or AArch64 EL0t unknown
+instruction class (EC 0). AArch32 modes, interrupt causes, other exception classes
+and kernel-origin faults are excluded. The saved privilege metadata is checked
+before retirement; a live same-root sibling and ready successor are still required.
+
+The faulting TID/kernel stack stay quarantined, its user-buffer/root lookup is
+cleared, and shared capabilities, mappings and DMA remain with the sibling root.
+Diagnostic retirement status is 256; there is no join/status retrieval API. An
+unrecoverable or last-root fault retains the previous architecture behavior.
+This is not general process fault isolation, active-root teardown or task reaping.
+
+Host regressions exercise the exact native privilege/syndrome predicates. Every
+QEMU gate requires a clone to execute UD2, a zero RISC-V instruction, or AArch64
+UDF and never resume after it. The parent must continue, observe no live sibling
+from the retired slot, then create the normal long-lived clone and complete the
+existing IPC, DMA and accelerator protocols. One new unsafe block in /init exists
+only to emit these intentional faulting instructions; the budget records it.

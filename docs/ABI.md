@@ -156,6 +156,13 @@ a ready successor is still required for the switch. No join/reap or address-
 space teardown is provided; repeated retirements can exhaust the bounded TID
 pool, after which clone returns Again. SYS_EXIT (9) still shuts down the guest.
 
+A user clone's native illegal-instruction trap can use the same shared-root
+retirement path (diagnostic status 256). It never resumes the faulting caller;
+the TID/stack remain quarantined and shared resources stay with live siblings.
+Only saved user-mode #UD / scause 2 / AArch64 EC 0 are eligible. Kernel faults,
+other exceptions and last-root faults keep their prior behavior. This adds no
+syscall, join API, active-root teardown or general fault isolation guarantee.
+
 `SYS_CLONE` is a **documented subset**, not Linux `clone` and not
 `fork`: no new address space, no TLS, no files, no `CLONE_*` flags.
 `entry` and `stack` must sit in the same known user window (16-byte

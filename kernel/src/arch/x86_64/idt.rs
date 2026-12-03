@@ -214,6 +214,12 @@ pub extern "C" fn isr_dispatch(frame: &mut InterruptFrame) {
                 return;
             }
             FAULTS.fetch_add(1, Ordering::Relaxed);
+            if crate::user_fault::x86(frame.cs, frame.vec)
+                && crate::task::exit_user_thread(frame, 256)
+            {
+                crate::console::write_str("[fault] retired user illegal-instruction thread\r\n");
+                return;
+            }
             crate::console::write_str("[fault] vec=");
             crate::console::write_u64(frame.vec);
             crate::console::write_str(" err=");
