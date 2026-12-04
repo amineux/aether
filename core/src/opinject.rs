@@ -895,7 +895,6 @@ pub fn run_opinject_bad_arg_demo() -> OpInjectBadArgReport {
     }
 }
 
-
 /// Host red-team report for OperatorInject submit unknown / mismatched slot.
 ///
 /// Sell line `[redteam] attack=opinject-unknown-slot` — existing
@@ -1071,11 +1070,13 @@ mod tests {
         assert!(r.all_ok());
     }
 
-
     #[test]
     fn opinject_not_running_demo_all_ok() {
         let r = run_opinject_not_running_demo();
-        assert!(r.not_running_refused, "submit/hot_add while stopped → NotRunning");
+        assert!(
+            r.not_running_refused,
+            "submit/hot_add while stopped → NotRunning"
+        );
         assert!(r.after_start_ok, "start then submit admits");
         assert!(r.all_ok());
     }
@@ -1106,5 +1107,281 @@ mod tests {
         assert!(r.empty_refused, "unpublished scale → UnknownSlot");
         assert!(r.mismatch_refused, "kind mismatch → UnknownSlot");
         assert!(r.all_ok());
+    }
+
+    fn seeded_mem() -> [u8; 32] {
+        let mut bytes = [0u8; 32];
+        for i in 0..8u32 {
+            let off = (i * 4) as usize;
+            bytes[off..off + 4].copy_from_slice(&(i as i32 + 1).to_le_bytes());
+        }
+        bytes
+    }
+
+    #[test]
+    fn republish_bumps_versions_and_stales_old_calls_without_relaunch() {
+        let mut inj = OperatorInject::with_resident_memcpy_saxpy();
+        let v1 = inj.slot_version(SLOT_MEMCPY).unwrap();
+        let tv = inj.table.table_version;
+        assert_eq!(inj.worker.table_seen, tv);
+        let v2 = inj.publish(SLOT_MEMCPY, InjectKind::Memcpy).unwrap();
+        assert_eq!(v2, v1 + 1);
+        assert_eq!(inj.table.table_version, tv + 1);
+        assert_eq!(inj.worker.table_seen, tv + 1, "running worker observes");
+        assert_eq!(inj.launches(), 1);
+        // Republishing one slot leaves the other slot's version alone.
+        assert_eq!(inj.slot_version(SLOT_SAXPY), Some(1));
+
+        let mut bytes = seeded_mem();
+        let mut mem = FlatOpMem {
+            base: 0,
+            bytes: &mut bytes,
+        };
+        let sb = sandbox();
+        assert_eq!(
+            inj.submit(&OpCall::memcpy(v1, 1, 0, OPINJECT_DST), &sb, &mut mem),
+            Err(InjectError::StaleVersion)
+        );
+        assert_eq!(
+            inj.submit(&OpCall::memcpy(v2, 1, 0, OPINJECT_DST), &sb, &mut mem),
+            Ok(())
+        );
+
+        // Publishing while stopped bumps the table but the worker does not
+        // observe it until the next start.
+        inj.stop();
+        let seen = inj.worker.table_seen;
+        inj.publish(SLOT_SAXPY, InjectKind::Saxpy).unwrap();
+        assert_eq!(inj.worker.table_seen, seen);
+        inj.start().unwrap();
+        assert_eq!(inj.worker.table_seen, inj.table.table_version);
+        assert_eq!(inj.launches(), 2);
+    }
+
+    #[test]
+    fn table_refuses_out_of_range_and_kindless_slots_without_bumping() {
+        let mut t = OpTable::new();
+        assert_eq!(t.get(MAX_OP_SLOTS as u8), None);
+        assert_eq!(t.get(u8::MAX), None);
+        // An unpublished slot reads as absent even though it holds a default.
+        assert_eq!(t.get(SLOT_MEMCPY), None);
+        assert_eq!(
+            t.publish(MAX_OP_SLOTS as u8, InjectKind::Memcpy),
+            Err(InjectError::UnknownSlot)
+        );
+        // Slot 3 is in range but no InjectKind lives there.
+        assert_eq!(t.publish(3, InjectKind::Scale), Err(InjectError::BadArg));
+        assert_eq!(
+            t.publish(SLOT_SAXPY, InjectKind::Memcpy),
+            Err(InjectError::BadArg)
+        );
+        assert_eq!(t.table_version, 0, "refused publishes do not bump");
+        assert_eq!(t, OpTable::new());
+        assert_eq!(t.publish(SLOT_SCALE, InjectKind::Scale), Ok(1));
+        assert_eq!(t.table_version, 1);
+        assert_eq!(
+            t.get(SLOT_SCALE),
+            Some(OpSlot {
+                kind: InjectKind::Scale,
+                version: 1,
+                published: true,
+            })
+        );
+    }
+
+    #[test]
+    fn submit_refusal_order_and_refusals_leave_memory_and_calls_untouched() {
+        let mut inj = OperatorInject::with_resident_memcpy_saxpy();
+        let mv = inj.slot_version(SLOT_MEMCPY).unwrap();
+        let mut bytes = seeded_mem();
+        let before = bytes;
+        let mut mem = FlatOpMem {
+            base: 0,
+            bytes: &mut bytes,
+        };
+        let mut tight = SidSandbox::new(StreamId::from_raw(OPINJECT_SID));
+        let _ = tight.push(SidRange::new(0, 8, true));
+
+        // n == 0 beats a missing slot, a stale version and an escaping span.
+        assert_eq!(
+            inj.submit(&OpCall::scale(99, 0, 1, 0, 0x1000), &tight, &mut mem),
+            Err(InjectError::BadArg)
+        );
+        // Missing slot beats a stale version.
+        assert_eq!(
+            inj.submit(&OpCall::scale(99, 1, 1, 0, 0x1000), &tight, &mut mem),
+            Err(InjectError::UnknownSlot)
+        );
+        // Kind/slot mismatch on a published slot is UnknownSlot, before version.
+        let mismatch = OpCall::new(SLOT_MEMCPY, InjectKind::Saxpy, 99, 1, 1, 0, 4);
+        assert_eq!(
+            inj.submit(&mismatch, &tight, &mut mem),
+            Err(InjectError::UnknownSlot)
+        );
+        // Stale version beats an escaping span.
+        assert_eq!(
+            inj.submit(&OpCall::memcpy(mv + 1, 1, 0, 0x1000), &tight, &mut mem),
+            Err(InjectError::StaleVersion)
+        );
+        assert_eq!(
+            inj.submit(&OpCall::memcpy(mv, 1, 0, 0x1000), &tight, &mut mem),
+            Err(InjectError::Oob)
+        );
+        // NotRunning beats everything, including n == 0.
+        inj.stop();
+        assert_eq!(
+            inj.submit(&OpCall::scale(99, 0, 1, 0, 0x1000), &tight, &mut mem),
+            Err(InjectError::NotRunning)
+        );
+        assert_eq!(inj.hot_add_scale(), Err(InjectError::NotRunning));
+        assert_eq!(inj.slot_version(SLOT_SCALE), None);
+        assert_eq!(inj.worker.calls, 0);
+        assert_eq!(bytes, before);
+    }
+
+    #[test]
+    fn read_only_window_admits_source_but_refuses_destination() {
+        let mut inj = OperatorInject::with_resident_memcpy_saxpy();
+        let mv = inj.slot_version(SLOT_MEMCPY).unwrap();
+        let mut sb = SidSandbox::new(StreamId::from_raw(OPINJECT_SID));
+        let _ = sb.push(SidRange::new(0, 0x10, false));
+        let _ = sb.push(SidRange::new(0x10, 0x10, true));
+        let mut bytes = seeded_mem();
+        let mut mem = FlatOpMem {
+            base: 0,
+            bytes: &mut bytes,
+        };
+        assert_eq!(
+            inj.submit(&OpCall::memcpy(mv, 4, 0, 0x10), &sb, &mut mem),
+            Ok(())
+        );
+        // Writing into the read-only half is refused even though it is mapped.
+        assert_eq!(
+            inj.submit(&OpCall::memcpy(mv, 4, 0x10, 0), &sb, &mut mem),
+            Err(InjectError::Oob)
+        );
+        // A span straddling both ranges is covered by neither single range.
+        assert_eq!(
+            inj.submit(&OpCall::memcpy(mv, 2, 0x0c, 0x18), &sb, &mut mem),
+            Err(InjectError::Oob)
+        );
+        assert_eq!(inj.worker.calls, 1);
+        assert_eq!(read_i32(&bytes, 0x10), 1);
+        assert_eq!(read_i32(&bytes, 0x1c), 4);
+        assert_eq!(read_i32(&bytes, 0x00), 1, "read-only half untouched");
+    }
+
+    #[test]
+    fn spans_that_wrap_the_address_space_are_oob_not_panics() {
+        let mut inj = OperatorInject::with_resident_memcpy_saxpy();
+        let mv = inj.slot_version(SLOT_MEMCPY).unwrap();
+        let mut bytes = seeded_mem();
+        let mut mem = FlatOpMem {
+            base: 0,
+            bytes: &mut bytes,
+        };
+        let mut wide = SidSandbox::new(StreamId::from_raw(OPINJECT_SID));
+        let _ = wide.push(SidRange::new(0, u64::MAX, true));
+        assert_eq!(
+            inj.submit(&OpCall::memcpy(mv, 2, u64::MAX - 3, 0), &wide, &mut mem),
+            Err(InjectError::Oob)
+        );
+        assert_eq!(
+            inj.submit(&OpCall::memcpy(mv, 1, 0, u64::MAX - 1), &wide, &mut mem),
+            Err(InjectError::Oob)
+        );
+        // Largest n: span proof passes the wide window, flat memory refuses.
+        assert_eq!(
+            inj.submit(&OpCall::memcpy(mv, u32::MAX, 0, 0), &wide, &mut mem),
+            Err(InjectError::Oob)
+        );
+        assert_eq!(inj.worker.calls, 0);
+    }
+
+    #[test]
+    fn saxpy_and_scale_wrap_i32_and_honor_negative_alpha() {
+        let mut inj = OperatorInject::with_resident_memcpy_saxpy();
+        let sv = inj.slot_version(SLOT_SAXPY).unwrap();
+        let cv = inj.hot_add_scale().unwrap();
+        let mut bytes = [0u8; 32];
+        bytes[0..4].copy_from_slice(&i32::MAX.to_le_bytes());
+        bytes[4..8].copy_from_slice(&(-3i32).to_le_bytes());
+        bytes[16..20].copy_from_slice(&1i32.to_le_bytes());
+        bytes[20..24].copy_from_slice(&10i32.to_le_bytes());
+        let mut mem = FlatOpMem {
+            base: 0,
+            bytes: &mut bytes,
+        };
+        let sb = sandbox();
+        inj.submit(&OpCall::saxpy(sv, 2, 2, 0, OPINJECT_DST), &sb, &mut mem)
+            .unwrap();
+        assert_eq!(
+            mem.load_i32(0x10),
+            Ok(i32::MAX.wrapping_mul(2).wrapping_add(1))
+        );
+        assert_eq!(mem.load_i32(0x14), Ok(4));
+        inj.submit(&OpCall::scale(cv, 2, -1, 0, OPINJECT_DST), &sb, &mut mem)
+            .unwrap();
+        assert_eq!(mem.load_i32(0x10), Ok(-i32::MAX));
+        assert_eq!(mem.load_i32(0x14), Ok(3));
+        // Source words are read-only for every op.
+        assert_eq!(mem.load_i32(0x00), Ok(i32::MAX));
+        assert_eq!(mem.load_i32(0x04), Ok(-3));
+        assert_eq!(inj.worker.calls, 2);
+    }
+
+    #[test]
+    fn flat_mem_bounds_respect_base_and_last_word() {
+        let mut bytes = [0u8; 8];
+        let mut mem = FlatOpMem {
+            base: 0x100,
+            bytes: &mut bytes,
+        };
+        assert_eq!(mem.load_i32(0xfc), Err(InjectError::Oob), "below base");
+        assert_eq!(mem.store_i32(0xff, 1), Err(InjectError::Oob));
+        assert_eq!(mem.store_i32(0x104, -7), Ok(()), "last whole word");
+        assert_eq!(mem.load_i32(0x104), Ok(-7));
+        assert_eq!(mem.load_i32(0x105), Err(InjectError::Oob), "straddles end");
+        assert_eq!(mem.store_i32(0x108, 1), Err(InjectError::Oob), "past end");
+        assert_eq!(mem.load_i32(u64::MAX), Err(InjectError::Oob));
+        assert_eq!(bytes, [0, 0, 0, 0, 0xf9, 0xff, 0xff, 0xff]);
+    }
+
+    #[test]
+    fn bytecode_layout_kinds_and_error_names() {
+        let c = OpCall::scale(0x0102_0304, 7, i32::MIN, u64::MAX, 0x1122_3344_5566_7788);
+        let b = c.to_le_bytes();
+        assert_eq!(b[0], SLOT_SCALE);
+        assert_eq!(b[1], InjectKind::Scale as u8);
+        assert_eq!(&b[2..4], &[0, 0], "pad written as zero");
+        assert_eq!(&b[4..8], &[4, 3, 2, 1]);
+        assert_eq!(&b[12..16], &i32::MIN.to_le_bytes());
+        assert_eq!(&b[16..24], &[0xff; 8]);
+        assert_eq!(&b[24..32], &0x1122_3344_5566_7788u64.to_le_bytes());
+        assert_eq!(OpCall::from_le_bytes(b), Ok(c));
+        let m = OpCall::memcpy(1, 1, 2, 3);
+        assert_eq!(OpCall::from_le_bytes(m.to_le_bytes()), Ok(m));
+
+        for bad in [3u8, 0x80, u8::MAX] {
+            let mut x = b;
+            x[0] = bad;
+            x[1] = bad;
+            assert_eq!(OpCall::from_le_bytes(x), Err(InjectError::BadArg));
+        }
+
+        for k in [InjectKind::Memcpy, InjectKind::Saxpy, InjectKind::Scale] {
+            assert_eq!(InjectKind::from_u8(k.slot()), Some(k));
+        }
+        assert_eq!(InjectKind::Saxpy.as_str(), "saxpy");
+        for e in [
+            InjectError::NotRunning,
+            InjectError::Busy,
+            InjectError::UnknownSlot,
+            InjectError::StaleVersion,
+            InjectError::Oob,
+            InjectError::BadArg,
+        ] {
+            assert_eq!(e.as_str(), format!("{e:?}"));
+        }
     }
 }
