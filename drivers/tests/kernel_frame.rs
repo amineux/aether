@@ -1,0 +1,99 @@
+//! Exercise the actual kernel frame allocator, not a second bitmap model.
+#[path = "../../kernel/src/image_load.rs"]
+#[allow(dead_code)]
+mod image_load;
+mod sync {
+    pub struct SpinLock<T>(std::sync::Mutex<T>);
+    impl<T> SpinLock<T> {
+        pub const fn new(value: T) -> Self {
+            Self(std::sync::Mutex::new(value))
+        }
+        pub fn lock(&self) -> std::sync::MutexGuard<'_, T> {
+            self.0.lock().unwrap()
+        }
+    }
+}
+#[path = "../../kernel/src/mm/frame.rs"]
+#[allow(dead_code)]
+mod frame;
+use aether_core::mmap::{PhysRegion, MAX_MANAGED_FRAMES};
+use aether_core::types::PhysAddr;
+
+// One test owns the allocator's global state for this integration-test binary.
+#[test]
+fn first_fit_covers_word_edges_capacity_holes_reservations_and_reuse() {
+    const BASE: u64 = 0x1000;
+    const PAGE: u64 = 4096;
+    for count in [
+        0,
+        1,
+        63,
+        64,
+        65,
+        127,
+        128,
+        129,
+        511,
+        512,
+        513,
+        MAX_MANAGED_FRAMES,
+    ] {
+        frame::init(BASE, BASE + count as u64 * PAGE);
+        assert_eq!(frame::nframes(), count);
+        assert_eq!(frame::used(), 0);
+        for index in 0..count {
+            assert_eq!(frame::alloc(), Some(PhysAddr(BASE + index as u64 * PAGE)));
+            assert_eq!(frame::used(), index + 1);
+        }
+        assert_eq!(frame::alloc(), None);
+        assert_eq!(frame::alloc(), None); // Exhaustion cannot change accounting.
+        assert_eq!(frame::used(), count);
+        if count != 0 {
+            // Reopen slots across both word boundaries and the final partial
+            // word, in descending order. Allocation must still be first-fit.
+            let mut freed = vec![0, count - 1];
+            freed.extend([63, 64, 127, 128].into_iter().filter(|i| *i < count));
+            freed.sort_unstable();
+            freed.dedup();
+            for &i in freed.iter().rev() {
+                frame::free(PhysAddr(BASE + i as u64 * PAGE));
+            }
+            for i in freed {
+                assert_eq!(frame::alloc(), Some(PhysAddr(BASE + i as u64 * PAGE)));
+            }
+            assert_eq!(frame::alloc(), None);
+            assert_eq!(frame::used(), count);
+        }
+    }
+
+    // A full reserved word, followed by one usable frame. The partial final
+    // word's padding must not be returned after that last frame is allocated.
+    frame::init_from_regions(&[
+        PhysRegion::new(BASE, BASE + PAGE).unwrap(),
+        PhysRegion::new(BASE + 128 * PAGE, BASE + 129 * PAGE).unwrap(),
+    ]);
+    assert_eq!(frame::nframes(), 129);
+    assert_eq!(frame::used(), 127);
+    assert_eq!(frame::alloc(), Some(PhysAddr(BASE)));
+    assert_eq!(frame::alloc(), Some(PhysAddr(BASE + 128 * PAGE)));
+    assert_eq!(frame::alloc(), None);
+    assert_eq!(frame::used(), 129);
+
+    // Image reservation rollback clears bits in multiple words. Reallocation
+    // must see the newly free lowest frame rather than keep a stale cursor.
+    frame::init(BASE, BASE + 130 * PAGE);
+    let held = frame::reserve_image_window(BASE + 63 * PAGE, BASE + 129 * PAGE).unwrap();
+    assert_eq!(frame::used(), 66);
+    for i in 0..63 {
+        assert_eq!(frame::alloc(), Some(PhysAddr(BASE + i * PAGE)));
+    }
+    assert_eq!(frame::alloc(), Some(PhysAddr(BASE + 129 * PAGE)));
+    assert_eq!(frame::alloc(), None);
+    drop(held);
+    assert_eq!(frame::used(), 64);
+    for i in 63..129 {
+        assert_eq!(frame::alloc(), Some(PhysAddr(BASE + i * PAGE)));
+    }
+    assert_eq!(frame::used(), 130);
+    assert_eq!(frame::alloc(), None);
+}
