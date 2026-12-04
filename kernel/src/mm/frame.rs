@@ -102,12 +102,22 @@ fn clear(bits: &mut [u64; BITMAP_WORDS], i: usize) {
 
 pub fn alloc() -> Option<PhysAddr> {
     let mut a = ALLOC.lock();
-    for i in 0..a.nframes {
-        if !test(&a.bits, i) {
-            set(&mut a.bits, i);
-            a.used += 1;
-            return Some(PhysAddr(a.base + i as u64 * FRAME));
+    // One word covers 64 frames. Invert it so trailing_zeros selects the
+    // lowest free frame, preserving first-fit ordering and reserved holes.
+    let words = a.nframes.div_ceil(64);
+    for word in 0..words {
+        let free = !a.bits[word];
+        if free == 0 {
+            continue;
         }
+        let i = word * 64 + free.trailing_zeros() as usize;
+        if i >= a.nframes {
+            // The last word may be partial; padding is never managed RAM.
+            return None;
+        }
+        set(&mut a.bits, i);
+        a.used += 1;
+        return Some(PhysAddr(a.base + i as u64 * FRAME));
     }
     None
 }
