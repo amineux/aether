@@ -122,7 +122,12 @@ pub fn alloc() -> Option<PhysAddr> {
     None
 }
 
+/// Release an exact page-aligned frame address. Malformed/out-of-range frees
+/// are ignored; the caller remains responsible for ownership of aligned frames.
 pub fn free(p: PhysAddr) {
+    if p.0 & (FRAME - 1) != 0 {
+        return;
+    }
     let mut a = ALLOC.lock();
     if p.0 < a.base {
         return;
