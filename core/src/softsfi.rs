@@ -496,7 +496,8 @@ fn step_verify(
             Ok(())
         }
         SoftOp::Dma => {
-            if insn.imm == 0 || insn.imm > u32::MAX as u64 || !insn.imm.is_multiple_of(WORD as u64) {
+            if insn.imm == 0 || insn.imm > u32::MAX as u64 || !insn.imm.is_multiple_of(WORD as u64)
+            {
                 return Err(SfiError::Unmodeled);
             }
             let dst = abs[rd].ok_or(SfiError::UnknownBase)?;
@@ -617,7 +618,8 @@ fn step_exec<M: SfiMem>(
             mem.store_u32(start, read_reg(regs, rd) as u32)
         }
         SoftOp::Dma => {
-            if insn.imm == 0 || insn.imm > u32::MAX as u64 || !insn.imm.is_multiple_of(WORD as u64) {
+            if insn.imm == 0 || insn.imm > u32::MAX as u64 || !insn.imm.is_multiple_of(WORD as u64)
+            {
                 return Err(SfiError::Unmodeled);
             }
             let dst = read_reg(regs, rd);
@@ -1022,10 +1024,19 @@ mod tests {
         let r = run_softsfi_bad_insn_demo();
         assert!(r.well_formed_ok, "in-bounds control verifies: {r:?}");
         assert!(r.bad_reg_refused, "rd/rs/rt >= MAX_REGS → BadInsn");
-        assert!(r.empty_refused, "empty program → BadInsn (verify + execute)");
+        assert!(
+            r.empty_refused,
+            "empty program → BadInsn (verify + execute)"
+        );
         assert!(r.capacity_refused, "push past MAX_INSNS → BadInsn");
-        assert!(r.bad_range_refused, "zero-bound / wrapping SidRange → BadInsn");
-        assert!(r.inject_no_write, "skip-verify bad-reg store → BadInsn, no write");
+        assert!(
+            r.bad_range_refused,
+            "zero-bound / wrapping SidRange → BadInsn"
+        );
+        assert!(
+            r.inject_no_write,
+            "skip-verify bad-reg store → BadInsn, no write"
+        );
         assert!(r.all_ok());
     }
 
@@ -1144,7 +1155,6 @@ mod tests {
         assert!(a.prove(SFI_BASE_A, 0, WORD, false).is_ok());
     }
 
-
     #[test]
     fn atomic_add_in_bounds_accepted() {
         let (mut bytes, a, b) = mem_with_secret();
@@ -1215,8 +1225,14 @@ mod tests {
     #[test]
     fn verifier_rejects_unknown_base() {
         let a = box_a();
-        assert_eq!(verify(&unknown_base_load_prog(), &a), Err(SfiError::UnknownBase));
-        assert_eq!(verify(&unknown_base_store_prog(), &a), Err(SfiError::UnknownBase));
+        assert_eq!(
+            verify(&unknown_base_load_prog(), &a),
+            Err(SfiError::UnknownBase)
+        );
+        assert_eq!(
+            verify(&unknown_base_store_prog(), &a),
+            Err(SfiError::UnknownBase)
+        );
     }
 
     #[test]
@@ -1285,7 +1301,10 @@ mod tests {
         assert!(r.tensor_reject, "tensor named refuse");
         assert!(r.heap_reject, "heap/alloc named refuse");
         assert!(r.unknown_reject, "unknown opcode / illegal width refuse");
-        assert!(r.unknown_base_reject, "load/store no base window → UnknownBase");
+        assert!(
+            r.unknown_base_reject,
+            "load/store no base window → UnknownBase"
+        );
         assert!(r.no_cross_read, "skip-verify does not leak B");
         assert!(r.all_ok());
     }
@@ -1302,5 +1321,261 @@ mod tests {
         assert_eq!(SfiError::Unmodeled.as_str(), "Unmodeled");
         assert!(SoftOp::Load.touches_memory());
         assert!(!SoftOp::Add.touches_memory());
+    }
+
+    fn prog(insns: &[Insn]) -> Program {
+        let mut p = Program::new();
+        for i in insns {
+            p.push(*i).unwrap();
+        }
+        p
+    }
+
+    #[test]
+    fn sid_range_covers_is_half_open_and_honors_write_bit() {
+        let rw = SidRange::new(0x100, 0x40, true);
+        assert!(rw.covers(0x100, 0x140, true));
+        assert!(rw.covers(0x13c, 0x140, false));
+        assert!(!rw.covers(0x13c, 0x144, false), "one word past the end");
+        assert!(!rw.covers(0xfc, 0x104, false), "starts below base");
+        // Empty and inverted spans are never covered.
+        assert!(!rw.covers(0x110, 0x110, false));
+        assert!(!rw.covers(0x120, 0x110, false));
+        let ro = SidRange::new(0x100, 0x40, false);
+        assert!(ro.covers(0x100, 0x104, false));
+        assert!(
+            !ro.covers(0x100, 0x104, true),
+            "read-only window refuses writes"
+        );
+        // A wrapping range built directly (push would refuse it) covers nothing.
+        let wrap = SidRange::new(u64::MAX - 3, 8, true);
+        assert!(!wrap.covers(u64::MAX - 3, u64::MAX, false));
+    }
+
+    #[test]
+    fn sandbox_caps_ranges_and_refuses_spans_straddling_two_windows() {
+        let mut s = SidSandbox::new(StreamId::from_raw(SFI_SID_A));
+        for i in 0..MAX_RANGES as u64 {
+            s.push(SidRange::new(i * 0x10, 0x10, true)).unwrap();
+        }
+        assert_eq!(s.len(), MAX_RANGES);
+        assert_eq!(
+            s.push(SidRange::new(0x1000, 0x10, true)),
+            Err(SfiError::BadInsn)
+        );
+        assert_eq!(s.len(), MAX_RANGES);
+        // Words inside one window prove; each proof must sit in a single window,
+        // so a DMA-sized span across two adjacent windows is refused.
+        assert_eq!(s.prove(0x10, 0xc, WORD, true), Ok((0x1c, 0x20)));
+        assert_eq!(s.prove(0x1c, 0, 2 * WORD, false), Err(SfiError::Oob));
+        assert_eq!(s.prove(0x18, 0, 2 * WORD, false), Ok((0x18, 0x20)));
+        // base + off overflow and a span past the last window are Oob, not panics.
+        assert_eq!(s.prove(u64::MAX, 1, WORD, false), Err(SfiError::Oob));
+        assert_eq!(s.prove(u64::MAX - 1, 0, WORD, false), Err(SfiError::Oob));
+        assert_eq!(
+            s.prove(MAX_RANGES as u64 * 0x10, 0, WORD, false),
+            Err(SfiError::Oob)
+        );
+    }
+
+    #[test]
+    fn from_iommu_keeps_only_that_sids_pins_and_their_write_bit() {
+        use crate::caps::{CapKind, CapRights, Capability};
+        use crate::iommu::MapRequest;
+        use crate::types::{PhysAddr, TenantId};
+        let cap = Capability::new(CapKind::Memory, CapRights::MEM_FULL, 1, TenantId(1))
+            .with_generation(1);
+        let sid_a = StreamId::from_raw(SFI_SID_A);
+        let sid_b = StreamId::from_raw(SFI_SID_B);
+        let mut iommu = IommuMap::new();
+        let rw = iommu
+            .map(
+                &cap,
+                MapRequest::pin_accel(PhysAddr(0x0100_0000), 0x1000, sid_a),
+            )
+            .unwrap();
+        let ro = iommu
+            .map(
+                &cap,
+                MapRequest {
+                    writable: false,
+                    ..MapRequest::pin_accel(PhysAddr(0x0110_0000), 0x1000, sid_a)
+                },
+            )
+            .unwrap();
+        let other = iommu
+            .map(
+                &cap,
+                MapRequest::pin_accel(PhysAddr(0x0120_0000), 0x1000, sid_b),
+            )
+            .unwrap();
+        let s = SidSandbox::from_iommu(&iommu, sid_a);
+        assert_eq!(s.sid, sid_a);
+        assert_eq!(s.len(), 2);
+        assert!(s.prove(rw.iova.0, 0xffc, WORD, true).is_ok());
+        assert!(s.prove(ro.iova.0, 0, WORD, false).is_ok());
+        assert_eq!(s.prove(ro.iova.0, 0, WORD, true), Err(SfiError::Oob));
+        assert_eq!(s.prove(other.iova.0, 0, WORD, false), Err(SfiError::Oob));
+        assert!(SidSandbox::from_iommu(&IommuMap::new(), sid_a).is_empty());
+    }
+
+    #[test]
+    fn verifier_tracks_r0_constants_and_clobbered_registers() {
+        let (mut bytes, a, b) = mem_with_secret();
+        // Writes to r0 are ignored: the load proves address 0, outside B's window.
+        let r0 = prog(&[Insn::add_imm(0, 0, SFI_BASE_B), Insn::load(1, 0, 0)]);
+        assert_eq!(verify(&r0, &b), Err(SfiError::Oob));
+        let mut mem = FlatMem {
+            base: 0,
+            bytes: &mut bytes,
+        };
+        assert_eq!(execute_unverified(&r0, &b, &mut mem), Err(SfiError::Oob));
+        // A load result is data, not a proved base.
+        let clobber = prog(&[
+            Insn::add_imm(1, 0, SFI_BASE_A),
+            Insn::load(1, 1, 0),
+            Insn::store(1, 1, 0),
+        ]);
+        assert_eq!(verify(&clobber, &a), Err(SfiError::UnknownBase));
+        // Known + unknown is unknown.
+        let mixed = prog(&[
+            Insn::add_imm(1, 0, SFI_BASE_A),
+            Insn::load(2, 1, 0),
+            Insn::add(3, 1, 2),
+            Insn::load(4, 3, 0),
+        ]);
+        assert_eq!(verify(&mixed, &a), Err(SfiError::UnknownBase));
+        // Known + known is a proved base; the store lands where the verifier proved.
+        let sum = prog(&[
+            Insn::add_imm(1, 0, 0x20),
+            Insn::add_imm(2, 0, 0x10),
+            Insn::add(3, 1, 2),
+            Insn::store(3, 3, 0),
+        ]);
+        assert_eq!(verify(&sum, &a), Ok(()));
+        let exec = run(&sum, &a, &mut mem).unwrap();
+        assert_eq!(exec.insns, 4);
+        assert_eq!(exec.regs[0], 0);
+        assert_eq!(exec.regs[3], 0x30);
+        assert_eq!(mem.load_u32(0x30), Ok(0x30));
+        // A constant base that overflows is Oob at verify and at runtime.
+        let wrap = prog(&[Insn::add_imm(1, 0, u64::MAX), Insn::add_imm(1, 1, 1)]);
+        assert_eq!(verify(&wrap, &a), Err(SfiError::Oob));
+        assert_eq!(execute_unverified(&wrap, &a, &mut mem), Err(SfiError::Oob));
+    }
+
+    #[test]
+    fn dma_length_edges_window_end_and_write_permission() {
+        let (mut bytes, a, _) = mem_with_secret();
+        for (i, w) in bytes[0..16].chunks_exact_mut(4).enumerate() {
+            w.copy_from_slice(&(0x1000 + i as u32).to_le_bytes());
+        }
+        let setup = [
+            Insn::add_imm(1, 0, SFI_BASE_A),
+            Insn::add_imm(2, 0, SFI_BASE_A + 0x20),
+        ];
+        let mut mem = FlatMem {
+            base: 0,
+            bytes: &mut bytes,
+        };
+        for len in [0u64, 6, u32::MAX as u64 + 4] {
+            let p = prog(&[setup[0], setup[1], Insn::encode(SoftOp::Dma, 2, 1, 0, len)]);
+            assert_eq!(verify(&p, &a), Err(SfiError::Unmodeled), "len {len}");
+            assert_eq!(
+                execute_unverified(&p, &a, &mut mem),
+                Err(SfiError::Unmodeled),
+                "len {len}"
+            );
+        }
+        // Multi-word copy ending exactly at the window end.
+        let fill = prog(&[setup[0], setup[1], Insn::dma(2, 1, 0x20)]);
+        assert_eq!(verify(&fill, &a), Ok(()));
+        run(&fill, &a, &mut mem).unwrap();
+        for i in 0..4u64 {
+            assert_eq!(mem.load_u32(0x20 + 4 * i), Ok(0x1000 + i as u32));
+        }
+        // One word further would run into tenant B's window.
+        let past = prog(&[setup[0], setup[1], Insn::dma(2, 1, 0x24)]);
+        assert_eq!(verify(&past, &a), Err(SfiError::Oob));
+        assert_eq!(execute_unverified(&past, &a, &mut mem), Err(SfiError::Oob));
+        assert_eq!(mem.load_u32(SFI_BASE_B), Ok(SFI_SECRET_B));
+        // Read-only window: may be a DMA source, never a destination or RMW target.
+        let mut ro = SidSandbox::new(StreamId::from_raw(SFI_SID_A));
+        ro.push(SidRange::new(0x00, 0x20, false)).unwrap();
+        ro.push(SidRange::new(0x20, 0x20, true)).unwrap();
+        assert_eq!(
+            verify(&prog(&[setup[0], setup[1], Insn::dma(2, 1, 8)]), &ro),
+            Ok(())
+        );
+        assert_eq!(
+            verify(&prog(&[setup[0], setup[1], Insn::dma(1, 2, 8)]), &ro),
+            Err(SfiError::Oob)
+        );
+        let rmw = prog(&[setup[0], Insn::atomic_add(3, 1, 0, 0)]);
+        assert_eq!(verify(&rmw, &ro), Err(SfiError::Oob));
+        assert_eq!(execute_unverified(&rmw, &ro, &mut mem), Err(SfiError::Oob));
+        assert_eq!(mem.load_u32(0), Ok(0x1000));
+    }
+
+    #[test]
+    fn atomic_add_wraps_u32_and_returns_old_value() {
+        let (mut bytes, a, _) = mem_with_secret();
+        bytes[4..8].copy_from_slice(&u32::MAX.to_le_bytes());
+        let p = prog(&[
+            Insn::add_imm(1, 0, SFI_BASE_A),
+            Insn::add_imm(2, 0, 2),
+            Insn::atomic_add(3, 1, 2, 4),
+            Insn::atomic_add(4, 1, 2, 4),
+        ]);
+        let mut mem = FlatMem {
+            base: 0,
+            bytes: &mut bytes,
+        };
+        let exec = run(&p, &a, &mut mem).unwrap();
+        assert_eq!(exec.regs[3], u32::MAX as u64);
+        assert_eq!(exec.regs[4], 1);
+        assert_eq!(mem.load_u32(4), Ok(3));
+        // The addend is truncated to 32 bits like the stored word.
+        let mut q = Program::new();
+        q.push(Insn::add_imm(1, 0, SFI_BASE_A)).unwrap();
+        q.push(Insn::add_imm(2, 0, (1u64 << 32) + 5)).unwrap();
+        q.push(Insn::atomic_add(0, 1, 2, 4)).unwrap();
+        let exec = run(&q, &a, &mut mem).unwrap();
+        assert_eq!(exec.regs[0], 0, "r0 stays hard-wired zero");
+        assert_eq!(mem.load_u32(4), Ok(8));
+    }
+
+    #[test]
+    fn flat_mem_bounds_are_checked_against_its_own_base() {
+        let mut bytes = [0u8; 16];
+        let mut mem = FlatMem {
+            base: 0x1000,
+            bytes: &mut bytes,
+        };
+        assert_eq!(mem.load_u32(0xffc), Err(SfiError::Oob), "below base");
+        assert_eq!(mem.store_u32(0x100c, 0xabcd), Ok(()), "last word");
+        assert_eq!(mem.load_u32(0x100c), Ok(0xabcd));
+        assert_eq!(mem.load_u32(0x100d), Err(SfiError::Oob), "straddles end");
+        assert_eq!(mem.store_u32(0x1010, 1), Err(SfiError::Oob));
+        assert_eq!(mem.store_u32(u64::MAX, 1), Err(SfiError::Oob));
+        assert_eq!(bytes[12..16], 0xabcdu32.to_le_bytes());
+        assert!(bytes[..12].iter().all(|&b| b == 0));
+        // A sandbox wider than the backing still faults instead of reading past it.
+        let mut small = [0u8; 4];
+        let mut mem = FlatMem {
+            base: 0,
+            bytes: &mut small,
+        };
+        let p = in_bounds_prog(SFI_BASE_A + 8);
+        assert_eq!(verify(&p, &box_a()), Ok(()));
+        assert_eq!(run(&p, &box_a(), &mut mem), Err(SfiError::Oob));
+        for e in [
+            SfiError::Oob,
+            SfiError::Unmodeled,
+            SfiError::BadInsn,
+            SfiError::UnknownBase,
+        ] {
+            assert_eq!(e.as_str(), format!("{e:?}"));
+        }
     }
 }
