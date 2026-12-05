@@ -96,4 +96,41 @@ fn first_fit_covers_word_edges_capacity_holes_reservations_and_reuse() {
     }
     assert_eq!(frame::used(), 130);
     assert_eq!(frame::alloc(), None);
+
+    // An interior address is not the frame returned by alloc. Reject every
+    // possible nonzero offset at the pool edges and across a bitmap boundary.
+    // Otherwise integer division in free rounds down and exposes a live page.
+    for offset in 1..PAGE {
+        for index in [0, 63, 64, 129] {
+            frame::free(PhysAddr(BASE + index * PAGE + offset));
+            assert_eq!(
+                frame::used(),
+                130,
+                "interior free: frame {index}, offset {offset}"
+            );
+        }
+    }
+    for invalid in [
+        0,
+        BASE - 1,
+        BASE + 130 * PAGE,
+        u64::MAX & !(PAGE - 1),
+        u64::MAX,
+    ] {
+        frame::free(PhysAddr(invalid));
+        assert_eq!(frame::used(), 130);
+    }
+    assert_eq!(frame::alloc(), None); // All original frames remain allocated.
+
+    // Exact frame addresses still release once and become first-fit again.
+    for index in [0, 63, 64, 129] {
+        let page = PhysAddr(BASE + index * PAGE);
+        frame::free(page);
+        assert_eq!(frame::used(), 129);
+        frame::free(page);
+        assert_eq!(frame::used(), 129); // Duplicate free is still a no-op.
+        assert_eq!(frame::alloc(), Some(page));
+        assert_eq!(frame::used(), 130);
+        assert_eq!(frame::alloc(), None);
+    }
 }
