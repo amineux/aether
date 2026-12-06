@@ -260,22 +260,20 @@ impl HodgeHarmonicTreeReport {
 /// [`HodgeError::HarmonicTreeReduce`]. SoftNoI Curl ring stays elsewhere.
 pub fn run_hodge_harmonic_tree_demo() -> HodgeHarmonicTreeReport {
     let gradient_tree_ok =
-        OperatorKernelHandle::bind(OpKernelId(1), CollectiveKind::Tree, FlowClass::Gradient).is_ok();
+        OperatorKernelHandle::bind(OpKernelId(1), CollectiveKind::Tree, FlowClass::Gradient)
+            .is_ok();
     let harmonic_plain_ok =
         OperatorKernelHandle::bind(OpKernelId(2), CollectiveKind::Torus, FlowClass::Harmonic)
             .is_ok();
-    let harmonic_tree_refuse = OperatorKernelHandle::bind(
-        OpKernelId(3),
-        CollectiveKind::Tree,
-        FlowClass::Harmonic,
-    ) == Err(HodgeError::HarmonicTreeReduce)
-        && compatible(CollectiveKind::Tree, FlowClass::Harmonic)
-            == Err(HodgeError::HarmonicTreeReduce);
+    let harmonic_tree_refuse =
+        OperatorKernelHandle::bind(OpKernelId(3), CollectiveKind::Tree, FlowClass::Harmonic)
+            == Err(HodgeError::HarmonicTreeReduce)
+            && compatible(CollectiveKind::Tree, FlowClass::Harmonic)
+                == Err(HodgeError::HarmonicTreeReduce);
 
     // Fabric meter agrees: TREE_OFFLOAD + Harmonic is the same refuse.
     let mut q = HodgeQuota::generous();
-    let admit_refuse =
-        q.admit(FlowClass::Harmonic, true) == Err(HodgeError::HarmonicTreeReduce);
+    let admit_refuse = q.admit(FlowClass::Harmonic, true) == Err(HodgeError::HarmonicTreeReduce);
     let mut q_plain = HodgeQuota::generous();
     let plain_admit = q_plain.admit(FlowClass::Harmonic, false).is_ok();
 
@@ -312,15 +310,14 @@ impl HodgeCurlTreeReport {
 /// [`HodgeError::CurlOnTree`]. SoftNoI fabric-class Curl ring stays elsewhere.
 pub fn run_hodge_curl_tree_demo() -> HodgeCurlTreeReport {
     let gradient_tree_ok =
-        OperatorKernelHandle::bind(OpKernelId(1), CollectiveKind::Tree, FlowClass::Gradient).is_ok();
+        OperatorKernelHandle::bind(OpKernelId(1), CollectiveKind::Tree, FlowClass::Gradient)
+            .is_ok();
     let curl_plain_ok =
         OperatorKernelHandle::bind(OpKernelId(2), CollectiveKind::Ring, FlowClass::Curl).is_ok();
-    let curl_tree_refuse = OperatorKernelHandle::bind(
-        OpKernelId(3),
-        CollectiveKind::Tree,
-        FlowClass::Curl,
-    ) == Err(HodgeError::CurlOnTree)
-        && compatible(CollectiveKind::Tree, FlowClass::Curl) == Err(HodgeError::CurlOnTree);
+    let curl_tree_refuse =
+        OperatorKernelHandle::bind(OpKernelId(3), CollectiveKind::Tree, FlowClass::Curl)
+            == Err(HodgeError::CurlOnTree)
+            && compatible(CollectiveKind::Tree, FlowClass::Curl) == Err(HodgeError::CurlOnTree);
 
     // Fabric meter agrees: TREE_OFFLOAD + Curl is the same refuse.
     let mut q = HodgeQuota::generous();
@@ -405,7 +402,8 @@ pub fn run_opkernel_class_mismatch_demo() -> OpKernelClassMismatchReport {
         && fabric.pending_as(tenant, ep).ok() == Some(0);
 
     let matched_ok = h.admit_as(&mut q, FlowClass::Gradient).is_ok()
-        && h.inject(&caps, cptr, &mut fabric, ep, tenant, b"allreduce").is_ok()
+        && h.inject(&caps, cptr, &mut fabric, ep, tenant, b"allreduce")
+            .is_ok()
         && fabric
             .recv_as(tenant, ep)
             .is_ok_and(|m| m.payload() == b"allreduce" && m.header.flow == FlowClass::Gradient);
@@ -487,7 +485,9 @@ pub fn run_opkernel_fabric_demo() -> OpKernelFabricReport {
         && fabric.pending_as(tenant, own).ok() == Some(0)
         && fabric.pending_as(other, foreign).ok() == Some(0);
 
-    let own_ok = h.inject(&caps, cptr, &mut fabric, own, tenant, b"allreduce").is_ok()
+    let own_ok = h
+        .inject(&caps, cptr, &mut fabric, own, tenant, b"allreduce")
+        .is_ok()
         && fabric
             .recv_as(tenant, own)
             .is_ok_and(|m| m.payload() == b"allreduce" && m.header.flow == FlowClass::Gradient);
@@ -539,16 +539,12 @@ mod tests {
         let r = run_hodge_curl_tree_demo();
         assert!(r.gradient_tree_ok, "Tree+Gradient must bind: {r:?}");
         assert!(r.curl_plain_ok, "Ring+Curl must bind: {r:?}");
-        assert!(
-            r.curl_tree_refuse,
-            "Tree+Curl must be CurlOnTree: {r:?}"
-        );
+        assert!(r.curl_tree_refuse, "Tree+Curl must be CurlOnTree: {r:?}");
         assert!(r.all_ok(), "{r:?}");
     }
 
     #[test]
     fn tree_binds_gradient_only() {
-
         assert!(OperatorKernelHandle::bind(
             OpKernelId(1),
             CollectiveKind::Tree,
@@ -620,9 +616,18 @@ mod tests {
     fn opkernel_fabric_demo_all_ok() {
         let r = run_opkernel_fabric_demo();
         assert!(r.own_ok, "own-endpoint inject admits: {r:?}");
-        assert!(r.payload_refused, "oversized payload → OpKernelError::Fabric(PayloadTooLarge)");
-        assert!(r.foreign_dest_refused, "foreign endpoint → OpKernelError::Fabric(NoSuchEndpoint)");
-        assert!(r.no_charge, "fabric refuses charge no Hodge quota, queue nothing");
+        assert!(
+            r.payload_refused,
+            "oversized payload → OpKernelError::Fabric(PayloadTooLarge)"
+        );
+        assert!(
+            r.foreign_dest_refused,
+            "foreign endpoint → OpKernelError::Fabric(NoSuchEndpoint)"
+        );
+        assert!(
+            r.no_charge,
+            "fabric refuses charge no Hodge quota, queue nothing"
+        );
         assert!(r.all_ok());
     }
 
@@ -650,8 +655,14 @@ mod tests {
     fn opkernel_class_mismatch_demo_all_ok() {
         let r = run_opkernel_class_mismatch_demo();
         assert!(r.matched_ok, "Tree+Gradient matched admit/inject: {r:?}");
-        assert!(r.admit_refused, "admit_as(Harmonic) → ClassMismatch, quota untouched");
-        assert!(r.inject_refused, "inject_as(Curl) → ClassMismatch, nothing queued");
+        assert!(
+            r.admit_refused,
+            "admit_as(Harmonic) → ClassMismatch, quota untouched"
+        );
+        assert!(
+            r.inject_refused,
+            "inject_as(Curl) → ClassMismatch, nothing queued"
+        );
         assert!(r.all_ok());
     }
 
@@ -799,5 +810,241 @@ mod tests {
             OperatorKernelHandle::from_badge(OpKernelId(1), h.badge()),
             Some(h)
         );
+    }
+
+    const ALL_KINDS: [CollectiveKind; 3] = [
+        CollectiveKind::Tree,
+        CollectiveKind::Ring,
+        CollectiveKind::Torus,
+    ];
+    const ALL_FLOWS: [FlowClass; 3] = [FlowClass::Gradient, FlowClass::Curl, FlowClass::Harmonic];
+
+    #[test]
+    fn badge_packs_topology_low_byte_flow_high_byte_for_every_bindable_pair() {
+        let mut bound = 0;
+        for kind in ALL_KINDS {
+            for flow in ALL_FLOWS {
+                let Ok(h) = OperatorKernelHandle::bind(OpKernelId(11), kind, flow) else {
+                    continue;
+                };
+                bound += 1;
+                assert_eq!(h.badge(), kind as u64 | ((flow as u64) << 8));
+                assert_eq!(h.badge() >> 16, 0, "badge uses bits 0..15 only");
+                assert_eq!(
+                    OperatorKernelHandle::from_badge(OpKernelId(11), h.badge()),
+                    Some(h)
+                );
+                assert_eq!(CollectiveKind::from_u8(kind as u8), Some(kind));
+            }
+        }
+        // Tree+Gradient plus all three classes on Ring and on Torus.
+        assert_eq!(bound, 7);
+        assert_eq!(CollectiveKind::Tree.as_str(), "tree");
+        assert_eq!(CollectiveKind::Ring.as_str(), "ring");
+        assert_eq!(CollectiveKind::Torus.as_str(), "torus");
+    }
+
+    #[test]
+    fn from_badge_refuses_tree_curl_tree_harmonic_and_unknown_bytes() {
+        let id = OpKernelId(1);
+        let pack = |t: u64, f: u64| t | (f << 8);
+        // Decoding re-runs the bind policy, so a forged Tree+Curl / Tree+Harmonic
+        // badge cannot reconstruct a handle that bind would have refused.
+        assert_eq!(OperatorKernelHandle::from_badge(id, pack(0, 1)), None);
+        assert_eq!(OperatorKernelHandle::from_badge(id, pack(0, 2)), None);
+        // Unknown topology / flow bytes.
+        assert_eq!(OperatorKernelHandle::from_badge(id, pack(3, 0)), None);
+        assert_eq!(OperatorKernelHandle::from_badge(id, pack(0xff, 1)), None);
+        assert_eq!(OperatorKernelHandle::from_badge(id, pack(1, 3)), None);
+        assert_eq!(OperatorKernelHandle::from_badge(id, pack(2, 0xff)), None);
+        for v in [3u8, 0x7f, u8::MAX] {
+            assert_eq!(CollectiveKind::from_u8(v), None);
+        }
+    }
+
+    #[test]
+    fn from_cap_requires_operator_kernel_kind_and_takes_id_from_object() {
+        let h =
+            OperatorKernelHandle::bind(OpKernelId(21), CollectiveKind::Ring, FlowClass::Harmonic)
+                .unwrap();
+        let ok = Capability::new(
+            CapKind::OperatorKernel,
+            CapRights::OPKERNEL_FULL,
+            21,
+            TenantId(1),
+        )
+        .with_badge(h.badge());
+        assert_eq!(OperatorKernelHandle::from_cap(&ok), Ok(h));
+        let other_obj = Capability::new(
+            CapKind::OperatorKernel,
+            CapRights::OPKERNEL_FULL,
+            22,
+            TenantId(1),
+        )
+        .with_badge(h.badge());
+        assert_eq!(
+            OperatorKernelHandle::from_cap(&other_obj).unwrap().id,
+            OpKernelId(22)
+        );
+        // Same badge on a non-OperatorKernel cap is not a handle.
+        let mem = Capability::new(CapKind::Memory, CapRights::MEM_FULL, 21, TenantId(1))
+            .with_badge(h.badge());
+        assert_eq!(
+            OperatorKernelHandle::from_cap(&mem),
+            Err(OpKernelError::NotBound)
+        );
+        // Right kind, forged Tree+Curl badge.
+        let forged = Capability::new(
+            CapKind::OperatorKernel,
+            CapRights::OPKERNEL_FULL,
+            21,
+            TenantId(1),
+        )
+        .with_badge(1 << 8);
+        assert_eq!(
+            OperatorKernelHandle::from_cap(&forged),
+            Err(OpKernelError::NotBound)
+        );
+    }
+
+    #[test]
+    fn inject_flags_are_async_with_topology_bits_only() {
+        let tree =
+            OperatorKernelHandle::bind(OpKernelId(1), CollectiveKind::Tree, FlowClass::Gradient)
+                .unwrap();
+        assert_eq!(
+            tree.inject_flags(),
+            MsgFlags(MsgFlags::ASYNC | MsgFlags::TREE_OFFLOAD)
+        );
+        for flow in ALL_FLOWS {
+            let ring =
+                OperatorKernelHandle::bind(OpKernelId(2), CollectiveKind::Ring, flow).unwrap();
+            assert_eq!(
+                ring.inject_flags(),
+                MsgFlags(MsgFlags::ASYNC | MsgFlags::RING_RESERVE)
+            );
+            let torus =
+                OperatorKernelHandle::bind(OpKernelId(3), CollectiveKind::Torus, flow).unwrap();
+            assert_eq!(torus.inject_flags(), MsgFlags(MsgFlags::ASYNC));
+            assert!(!torus.inject_flags().is_sync());
+            assert!(!torus.inject_flags().is_grant());
+        }
+    }
+
+    #[test]
+    fn inject_with_bind_but_no_submit_is_not_bound_and_queues_nothing() {
+        let mut fabric = Fabric::new();
+        let ep = fabric.create_endpoint(TenantId(1)).unwrap();
+        let mut caps = tab();
+        let h = OperatorKernelHandle::bind(OpKernelId(12), CollectiveKind::Ring, FlowClass::Curl)
+            .unwrap();
+        let full = h.mint(&mut caps).unwrap();
+        let bind_only = caps
+            .derive(full, CapRights(CapRights::READ | CapRights::BIND))
+            .unwrap();
+        assert!(require_opkernel_bind(&caps, bind_only).is_ok());
+        assert_eq!(
+            h.inject(&caps, bind_only, &mut fabric, ep, TenantId(1), b"x")
+                .unwrap_err(),
+            OpKernelError::NotBound
+        );
+        assert_eq!(fabric.pending_unchecked(ep).unwrap(), 0);
+        // The parent with SUBMIT still injects.
+        h.inject(&caps, full, &mut fabric, ep, TenantId(1), b"x")
+            .unwrap();
+        assert_eq!(fabric.pending_unchecked(ep).unwrap(), 1);
+    }
+
+    #[test]
+    fn inject_through_cap_naming_a_different_handle_is_not_bound() {
+        let mut fabric = Fabric::new();
+        let ep = fabric.create_endpoint(TenantId(1)).unwrap();
+        let mut caps = tab();
+        let minted =
+            OperatorKernelHandle::bind(OpKernelId(5), CollectiveKind::Ring, FlowClass::Curl)
+                .unwrap();
+        let cptr = minted.mint(&mut caps).unwrap();
+        // Same id, different class: the class check passes (self.flow is used),
+        // but the cap names Ring+Curl, not Ring+Gradient.
+        let other_class =
+            OperatorKernelHandle::bind(OpKernelId(5), CollectiveKind::Ring, FlowClass::Gradient)
+                .unwrap();
+        // Same topology and class, different id.
+        let other_id =
+            OperatorKernelHandle::bind(OpKernelId(6), CollectiveKind::Ring, FlowClass::Curl)
+                .unwrap();
+        // Same id and class, different topology.
+        let other_topo =
+            OperatorKernelHandle::bind(OpKernelId(5), CollectiveKind::Torus, FlowClass::Curl)
+                .unwrap();
+        for h in [other_class, other_id, other_topo] {
+            assert_eq!(
+                h.inject(&caps, cptr, &mut fabric, ep, TenantId(1), b"x")
+                    .unwrap_err(),
+                OpKernelError::NotBound,
+                "{h:?}"
+            );
+        }
+        assert_eq!(fabric.pending_unchecked(ep).unwrap(), 0);
+    }
+
+    #[test]
+    fn injected_header_carries_badge_phase_route_and_sender() {
+        let mut fabric = Fabric::new();
+        let ep = fabric.create_endpoint(TenantId(1)).unwrap();
+        let mut caps = tab();
+        let h = OperatorKernelHandle::bind(OpKernelId(13), CollectiveKind::Torus, FlowClass::Curl)
+            .unwrap();
+        let cptr = h.mint(&mut caps).unwrap();
+        h.inject(&caps, cptr, &mut fabric, ep, TenantId(1), b"abc")
+            .unwrap();
+        let got = fabric.recv_unchecked(ep).unwrap();
+        assert_eq!(got.header.dest, ep);
+        assert_eq!(got.header.badge, h.badge());
+        assert_eq!(got.header.flags, h.inject_flags());
+        assert_eq!(got.header.route, ChipletRoute::LOCAL);
+        assert_eq!(got.header.sender_tenant, TenantId(1));
+        assert_eq!(got.header.flow, FlowClass::Curl);
+        assert_eq!(got.header.phase, Phase::Exchange);
+        assert_eq!(got.header.n_caps, 0);
+        assert_eq!(got.payload(), b"abc");
+    }
+
+    #[test]
+    fn inject_with_forged_sender_tenant_is_refused_by_checked_send() {
+        let mut fabric = Fabric::new();
+        let ep = fabric.create_endpoint(TenantId(1)).unwrap();
+        let mut caps = tab();
+        let h =
+            OperatorKernelHandle::bind(OpKernelId(14), CollectiveKind::Tree, FlowClass::Gradient)
+                .unwrap();
+        let cptr = h.mint(&mut caps).unwrap();
+        // tab is owned by tenant 1; the message claims tenant 2.
+        assert_eq!(
+            h.inject(&caps, cptr, &mut fabric, ep, TenantId(2), b"x")
+                .unwrap_err(),
+            OpKernelError::Fabric(FabricError::NoSuchEndpoint)
+        );
+        assert_eq!(fabric.pending_unchecked(ep).unwrap(), 0);
+    }
+
+    #[test]
+    fn admit_as_matched_charges_quota_until_exhausted() {
+        let h = OperatorKernelHandle::bind(OpKernelId(15), CollectiveKind::Ring, FlowClass::Curl)
+            .unwrap();
+        let mut q = HodgeQuota { remain: [5, 2, 5] };
+        h.admit_as(&mut q, FlowClass::Curl).unwrap();
+        h.admit_as(&mut q, FlowClass::Curl).unwrap();
+        assert_eq!(q.remain(FlowClass::Curl), 0);
+        assert_eq!(
+            h.admit_as(&mut q, FlowClass::Curl).unwrap_err(),
+            OpKernelError::Hodge(HodgeError::QuotaExceeded)
+        );
+        // Mismatch is still ClassMismatch, not QuotaExceeded, on an empty class.
+        assert_eq!(
+            h.admit_as(&mut q, FlowClass::Gradient).unwrap_err(),
+            OpKernelError::ClassMismatch
+        );
+        assert_eq!(q.remain, [5, 0, 5], "other classes untouched");
     }
 }
