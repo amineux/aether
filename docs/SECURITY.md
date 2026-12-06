@@ -361,18 +361,38 @@ only while another live thread shares its root and a ready successor exists.
 The policy checks queue liveness and trusted roots before mutation; kernel or
 other-root threads do not satisfy the sibling requirement. The retired queue
 entry cannot be scheduled or woken. Its saved user buffer and root lookup are
-cleared, while its TID stays allocated and its kernel stack is not overwritten:
-the trap return still runs on that stack. This quarantine prevents TID aliasing
-and premature stack reuse; it does not reclaim slots. Shared caps, pages and DMA
-remain live for the sibling. No automatic endpoint close or process cleanup is
-performed. The last root thread returns Again and remains running.
+cleared. Its old TID remains invalid and its kernel stack is not overwritten
+until a later SYS_CLONE user entry: the retirement trap itself still uses it.
 
-All seven QEMU gates require two actual retirements, a non-returning user-thread
-protocol with distinct TIDs, last-root/reserved-argument refusals, and continued
-parent IPC/DMA/accelerator/endpoint behavior. Host tests exercise successor
-selection, atomic refusals, blocked siblings and retired-slot exclusion. There is
-no join/reap API; quarantined TIDs can exhaust clone capacity. Root-reuse lifetime
-cleanup must accompany future process teardown before roots can be recycled.
+The fixed eight-slot BSP scheduler now uses generation-tagged u32 TIDs, exported
+as zero-extended u64 handles. A reused slot adds eight to its previous handle;
+lookup checks the complete installed identity before exposing a root or writing
+saved completion state. A stale/high-bit handle cannot alias the new occupant.
+Overflow leaves that slot quarantined rather than repeating a handle. First-use
+and boot IDs remain unchanged. The queue stores full handles, not slot indices.
+
+Only used entries whose root was cleared by successful shared-root retirement
+are candidates. Unused slots are preferred. Recycling occurs in the IRQ-masked
+BSP SYS_CLONE path after a new user trap has entered on the survivor's stack;
+the exact guard also excludes the current slot, malformed/overflowing frame
+bounds and overlap between that active frame and the retired kernel stack. The
+new frame replaces saved registers and the retired stack is reset at installation.
+Do not invoke this path before trap return or generalize it to AP userspace,
+NMI scheduling or arbitrary kernel-side allocation: those need a stronger lifetime
+protocol. Current APs run only kernel code. No architecture return assembly changed.
+
+Shared caps, pages and DMA remain live for the sibling. No automatic endpoint
+close, last-root teardown or process cleanup is performed. The last root thread
+returns Again and remains running. This change recycles thread slots/stacks; it
+does not add join/status retrieval or free shared address spaces.
+
+All seven QEMU gates retain the original exit/fault and IPC/DMA/accelerator gates,
+and additionally require twelve sequential clone/retire cycles with distinct TIDs,
+last-root refusal after each cycle, and another native illegal-instruction fault
+after slot reuse. This exceeds the table capacity. Host tests exercise exact
+handle matching, generation/overlap/wrap guards and repeated CpuQueue retirement
+with stale wake refusal. Root-reuse cleanup remains required before process roots
+can be recycled.
 Treat isolation as “the cap tables + Soft SMMU + task-local
 USER leaves do the right thing” — which is the part we can unit-test
 and boot-test today — not “the hardware cannot cheat.” The kernel
@@ -481,7 +501,7 @@ that count. Test roots are never installed or registered; existing boot protocol
 then exercise the normal public constructor.
 
 This helper covers private page-table allocation failure. Destruction of active
-address spaces and user-thread reaping remain unsupported. The boot-image loader
+address spaces and shared-root resource teardown remain unsupported. The boot-image loader
 separately manages reservations and copy ordering, as described below. Existing
 SMP/PCID limitations remain.
 
@@ -518,11 +538,12 @@ instruction class (EC 0). AArch32 modes, interrupt causes, other exception class
 and kernel-origin faults are excluded. The saved privilege metadata is checked
 before retirement; a live same-root sibling and ready successor are still required.
 
-The faulting TID/kernel stack stay quarantined, its user-buffer/root lookup is
-cleared, and shared capabilities, mappings and DMA remain with the sibling root.
+The faulting TID is invalidated and its stack is retained through trap return;
+later-trap reuse follows the shared-root rules above. Its user-buffer/root lookup
+is cleared; shared capabilities, mappings and DMA remain with the sibling root.
 Diagnostic retirement status is 256; there is no join/status retrieval API. An
 unrecoverable or last-root fault retains the previous architecture behavior.
-This is not general process fault isolation, active-root teardown or task reaping.
+This is not general process fault isolation, active-root teardown or a join API.
 
 Host regressions exercise the exact native privilege/syndrome predicates. Every
 QEMU gate requires a clone to execute UD2, a zero RISC-V instruction, or AArch64
