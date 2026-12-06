@@ -234,7 +234,7 @@ fn dispatch_trap(
             }) {
                 return Err(SysError::Fault);
             }
-            task::clone_user(a0, a1).ok_or(SysError::Again)
+            task::clone_user(a0, a1, frame).ok_or(SysError::Again)
         }
         SYS_MMAP => sys_mmap(a0, a1, a2),
         SYS_THREAD_EXIT => {

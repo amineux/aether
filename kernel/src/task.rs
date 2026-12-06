@@ -42,12 +42,13 @@ pub const TID_USER: u32 = 2;
 pub const TID_PROBE: u32 = 3;
 const KSTACK_SIZE: usize = 16 * 1024;
 /// Slots 1..MAX-1; matches [`aether_core::preempt::MAX_THREADS`].
-const MAX: usize = 8;
+const MAX: usize = crate::thread_id::SLOTS;
 
 #[repr(align(16))]
 struct KStack([u8; KSTACK_SIZE]);
 
 struct Thread {
+    id: u32,
     saved: InterruptFrame,
     kstack: KStack,
     kstack_top: u64,
@@ -108,6 +109,7 @@ const EMPTY_FRAME: InterruptFrame = InterruptFrame {
 
 const fn empty_thread() -> Thread {
     Thread {
+        id: 0,
         saved: EMPTY_FRAME,
         kstack: KStack([0; KSTACK_SIZE]),
         kstack_top: 0,
@@ -139,7 +141,7 @@ fn tasks() -> &'static mut Tasks {
 }
 
 fn slot_index(id: u32) -> usize {
-    id as usize
+    crate::thread_id::slot(id)
 }
 
 fn kstack_top(t: &Thread) -> u64 {
@@ -308,6 +310,7 @@ pub fn init() {
 fn install(id: u32, frame: InterruptFrame) {
     let t = tasks();
     let i = slot_index(id);
+    t.threads[i].id = id;
     t.threads[i].saved = frame;
     t.threads[i].kstack_top = kstack_top(&t.threads[i]);
     t.threads[i].used = true;
@@ -345,9 +348,28 @@ pub fn spawn_user_task(id: u32, entry: u64, stack: u64, cr3: u64) {
     install(id, user_frame(entry, stack));
 }
 
-fn alloc_tid() -> Option<u32> {
+fn alloc_tid(frame: &InterruptFrame) -> Option<u32> {
     let t = tasks();
-    (1..MAX as u32).find(|&id| !t.threads[slot_index(id)].used)
+    if let Some(id) = (1..MAX as u32).find(|&id| !t.threads[slot_index(id)].used) {
+        return Some(id);
+    }
+    // SYS_CLONE is a later user entry on the BSP with IRQs masked. Its
+    // architecture trampoline has already restored the survivor's stack.
+    // Never recycle at exit_user_thread: that trap is still using the old one.
+    t.threads.iter().skip(1).find_map(|th| {
+        if !th.used || th.cr3 != 0 {
+            return None;
+        }
+        let lo = th.kstack.0.as_ptr() as u64;
+        crate::thread_id::reuse(
+            th.id,
+            t.current,
+            lo,
+            lo + KSTACK_SIZE as u64,
+            frame as *const InterruptFrame as u64,
+            core::mem::size_of::<InterruptFrame>() as u64,
+        )
+    })
 }
 
 fn set_user_arg0(id: u32, val: u64) {
@@ -365,20 +387,20 @@ fn set_user_arg0(id: u32, val: u64) {
 
 /// `SYS_CLONE`: new user thread, same CR3/satp as the caller, own stack.
 /// `None` = caller is not a user thread or the table is full.
-pub fn clone_user(entry: u64, stack: u64) -> Option<u64> {
+pub fn clone_user(entry: u64, stack: u64, frame: &InterruptFrame) -> Option<u64> {
     let t = tasks();
     if !t.started {
         return None;
     }
     let cur = t.current;
-    if slot_index(cur) >= MAX || !t.threads[slot_index(cur)].used {
+    if t.threads[slot_index(cur)].id != cur || !t.threads[slot_index(cur)].used {
         return None;
     }
     let cr3 = t.threads[slot_index(cur)].cr3;
     if cr3 == 0 || cr3 == crate::mm::paging::kernel_cr3() {
         return None;
     }
-    let id = alloc_tid()?;
+    let id = alloc_tid(frame)?;
     spawn_user_task(id, entry, stack, cr3);
     set_user_arg0(id, id as u64);
     write_str("[sched] clone tid=");
@@ -394,7 +416,12 @@ pub fn current_id() -> u32 {
 }
 
 pub fn thread_cr3(id: u32) -> u64 {
-    tasks().threads[slot_index(id)].cr3
+    let th = &tasks().threads[slot_index(id)];
+    if crate::thread_id::matches(u64::from(id), th.id) {
+        th.cr3
+    } else {
+        0
+    }
 }
 
 /// Resolve an untrusted full-width TID without truncation or unchecked indexing.
@@ -405,8 +432,13 @@ pub fn user_root(id: u64) -> Option<u64> {
     if !t.started {
         return None;
     }
-    let thread = t.threads.get(usize::try_from(id).ok()?)?;
-    if !thread.used || thread.cr3 == 0 || thread.cr3 == crate::mm::paging::kernel_cr3() {
+    let raw = u32::try_from(id).ok()?;
+    let thread = &t.threads[slot_index(raw)];
+    if !crate::thread_id::matches(id, thread.id)
+        || !thread.used
+        || thread.cr3 == 0
+        || thread.cr3 == crate::mm::paging::kernel_cr3()
+    {
         None
     } else {
         Some(thread.cr3)
@@ -422,7 +454,7 @@ pub fn current_user_root() -> Option<u64> {
         return None;
     }
     let cur = t.current;
-    if slot_index(cur) >= MAX || !t.threads[slot_index(cur)].used {
+    if t.threads[slot_index(cur)].id != cur || !t.threads[slot_index(cur)].used {
         return None;
     }
     let cr3 = t.threads[slot_index(cur)].cr3;
@@ -479,8 +511,8 @@ pub fn resched_from_trap(frame: &mut InterruptFrame, block: Option<WaitWhy>, use
 }
 
 /// Retire a shared-root user thread from an IRQ-masked trap on the BSP.
-/// Keep used=true and the kernel stack untouched: the return trampoline is
-/// still executing on that stack, and stale TIDs must not alias new threads.
+/// Keep used=true and the kernel stack untouched until a later SYS_CLONE
+/// enters from userspace on the survivor's stack. Never recycle in this trap.
 pub fn exit_user_thread(frame: &mut InterruptFrame, status: u64) -> bool {
     let t = tasks();
     if !t.started {
@@ -491,7 +523,9 @@ pub fn exit_user_thread(frame: &mut InterruptFrame, status: u64) -> bool {
     let roots = |id: u32| {
         t.threads
             .get(slot_index(id))
-            .filter(|thread| thread.used && thread.cr3 != 0 && thread.cr3 != kernel_root)
+            .filter(|thread| {
+                thread.id == id && thread.used && thread.cr3 != 0 && thread.cr3 != kernel_root
+            })
             .map(|thread| thread.cr3)
     };
     let Some(root) = roots(current) else {
@@ -506,7 +540,7 @@ pub fn exit_user_thread(frame: &mut InterruptFrame, status: u64) -> bool {
     let retired = &mut t.threads[slot_index(current)];
     retired.user_buf = 0;
     retired.cr3 = 0;
-    // Do not release used or clear kstack. alloc_tid must quarantine this TID.
+    // A later clone may reuse the slot with a fresh generation, never this ID.
     mark_switched();
     write_str("[sched] retired shared-root user thread tid=");
     write_u64(current as u64);
@@ -547,13 +581,19 @@ pub fn wake_accel(queue: u32, tid: u32) {
 pub fn take_user_buf(id: u32) -> u64 {
     let t = tasks();
     let i = slot_index(id);
+    if t.threads[i].id != id {
+        return 0;
+    }
     let p = t.threads[i].user_buf;
     t.threads[i].user_buf = 0;
     p
 }
 
 pub fn set_saved_rax(id: u32, rax: u64) {
-    tasks().threads[slot_index(id)].saved.set_ret(rax);
+    let th = &mut tasks().threads[slot_index(id)];
+    if th.id == id {
+        th.saved.set_ret(rax);
+    }
 }
 
 pub fn blocked_recv_thread(ep: u32) -> Option<u32> {

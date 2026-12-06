@@ -97,7 +97,7 @@ Entry is `svc #0`; the kernel returns with `eret`.
 | 12 | `cap_grant(src_cptr, target_tid, rights)` | Copy endpoint READ/WRITE rights to a live user's different registered cap space. Requires Endpoint+GRANT and attenuation; nonzero rights must contain only READ (1) and/or WRITE (2). Returns destination CPtr; source retained. Other authority/targets refused with `-NoCap`, full destination with `-Again`. Additive; 0–11 unchanged. |
 | 13 | `cap_revoke(src_cptr, flags, reserved)` | Requires Endpoint+GRANT. Revoke descendants across registered boot cap spaces, retaining the source. Both trailing args must be 0. Returns 0; `-Inval` for reserved args, `-NoCap` for refused authority. Blocked receives losing READ return `-NoCap`; queued messages are retained. Additive; 0–12 unchanged. |
 | 14 | `ep_close(src_cptr, flags, reserved)` | Requires Endpoint+GRANT and endpoint ownership. Deletes the source and descendants across boot cap spaces and closes the fabric object. Trailing args must be 0. Returns 0, `-Inval` for reserved args, `-NoCap` for refused authority. All blocked receives on the closed object return `-NoCap`. Additive; 0–13 unchanged. |
-| 15 | `thread_exit(status, flags, reserved)` | Shared-root user-thread retirement. Trailing args must be 0. Success never resumes the caller. `-Inval` for reserved args; `-Again` unless a live sibling shares the root and a ready successor exists. TID/kernel stack quarantined; shared objects retained. Status is diagnostic only, without a join API. Additive; 0–14 unchanged. |
+| 15 | `thread_exit(status, flags, reserved)` | Shared-root user-thread retirement. Trailing args must be 0. Success never resumes the caller. `-Inval` for reserved args; `-Again` unless a live sibling shares the root and a ready successor exists. Old TID invalidated; slot reuse deferred to a later user trap with a fresh generation; shared objects retained. Status is diagnostic only, without a join API. Additive; 0–14 unchanged. |
 
 `SYS_MMAP` failure is atomic for page-table edits and frame ownership: a failed
 multi-page request restores its original PTEs and releases every newly allocated
@@ -146,19 +146,25 @@ This does not implement thread exit, root recycling or general object destructio
 
 SYS_THREAD_EXIT retires only the caller's CPU queue entry and clears its saved
 user-buffer pointer/root lookup. It switches to a ready successor through the
-existing trap-frame path. The old TID stays allocated and its kernel stack stays
-untouched because the return trampoline is still using it; clone allocation must
-not reuse either. Retired IDs cannot be grant destinations. Shared capabilities,
-page tables, user memory and DMA pins remain owned by the live sibling root.
-The last live thread of a root is refused with Again, even if another root or a
-kernel thread is runnable. A blocked live sibling counts for root lifetime, but
-a ready successor is still required for the switch. No join/reap or address-
-space teardown is provided; repeated retirements can exhaust the bounded TID
-pool, after which clone returns Again. SYS_EXIT (9) still shuts down the guest.
+existing trap-frame path. The old TID remains invalid and its kernel stack stays
+untouched through that trap's return. On a later IRQ-masked BSP SYS_CLONE entry,
+an unused slot is preferred; otherwise a retired slot may be reset only when it
+is not the current slot and its stack does not overlap the active trap frame.
+The low three TID bits identify the eight-entry slot table; reuse increments the
+u32 generation by eight. Lookup compares the complete zero-extended handle, so
+an old TID or a high-bit alias cannot name the new occupant. Generation overflow
+refuses reuse instead of wrapping. Boot TIDs and first-use handles are unchanged.
+Retired IDs cannot be grant destinations. Shared capabilities, page tables, user
+memory and DMA pins remain owned by the live sibling root. The last live thread
+of a root is refused with Again, even if another root or kernel thread is runnable.
+A blocked live sibling counts for root lifetime, but a ready successor is still
+required. Clone still returns Again when every slot is live or no retired slot
+is eligible. This is bounded thread-slot recycling, without a join/status API or
+address-space teardown. SYS_EXIT (9) still shuts down the guest.
 
 A user clone's native illegal-instruction trap can use the same shared-root
 retirement path (diagnostic status 256). It never resumes the faulting caller;
-the TID/stack remain quarantined and shared resources stay with live siblings.
+the old TID is invalidated and stack reuse follows the same later-trap rules; shared resources stay with live siblings.
 Only saved user-mode #UD / scause 2 / AArch64 EC 0 are eligible. Kernel faults,
 other exceptions and last-root faults keep their prior behavior. This adds no
 syscall, join API, active-root teardown or general fault isolation guarantee.

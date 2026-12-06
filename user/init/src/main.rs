@@ -419,6 +419,47 @@ fn user_fault_probe() -> bool {
     true
 }
 
+static RECYCLE_STARTED: AtomicU64 = AtomicU64::new(0);
+static RECYCLE_RETURNED: AtomicU64 = AtomicU64::new(0);
+
+extern "C" fn recycling_thread(tid: u64) -> ! {
+    RECYCLE_STARTED.store(tid, Ordering::Release);
+    let _ = sys(SYS_THREAD_EXIT, 38, 0, 0);
+    RECYCLE_RETURNED.store(1, Ordering::Release);
+    loop {
+        yield_now();
+    }
+}
+
+fn thread_reuse_probe() -> bool {
+    let top = (core::ptr::addr_of_mut!(EXIT_STACK) as *mut u8)
+        .wrapping_add(core::mem::size_of::<ChildStack>()) as u64;
+    let mut seen = [0u64; 12];
+    for round in 0..seen.len() {
+        RECYCLE_STARTED.store(0, Ordering::Release);
+        let tid = sys(SYS_CLONE, recycling_thread as usize as u64, top, 0);
+        if tid <= 0 || seen[..round].contains(&(tid as u64)) {
+            return false;
+        }
+        seen[round] = tid as u64;
+        for _ in 0..32 {
+            yield_now();
+        }
+        if RECYCLE_STARTED.load(Ordering::Acquire) != tid as u64
+            || RECYCLE_RETURNED.load(Ordering::Acquire) != 0
+            || sys(SYS_THREAD_EXIT, 0, 0, 0) != -4
+        {
+            return false;
+        }
+    }
+    // A second native fault now runs after slot reuse, with a generation TID.
+    if !user_fault_probe() {
+        return false;
+    }
+    debug_print(b"[init] retired thread slots reused with fresh tids; parent alive\r\n");
+    true
+}
+
 fn clone_mapping_probe() -> bool {
     use aether_core::sysnr::{
         USER_AA_IMAGE_BASE, USER_AA_IMAGE_END, USER_IMAGE_BASE, USER_IMAGE_END, USER_PROBE_BASE,
@@ -475,7 +516,7 @@ fn thread_exit_probe() -> bool {
         }
         prior = tid as u64;
     }
-    // Retired slots must not count as live siblings or be silently reused.
+    // Retired handles must not count as live siblings or alias a new thread.
     if sys(SYS_THREAD_EXIT, 0, 0, 0) != -4 {
         return false;
     }
@@ -690,6 +731,10 @@ pub extern "C" fn _start() -> ! {
     }
     if !user_fault_probe() {
         debug_print(b"[init] user fault containment FAIL\r\n");
+        exit(1);
+    }
+    if !thread_reuse_probe() {
+        debug_print(b"[init] thread slot reuse FAIL\r\n");
         exit(1);
     }
     if !spawn_user_thread() {
