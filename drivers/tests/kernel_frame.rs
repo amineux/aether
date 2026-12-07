@@ -133,4 +133,56 @@ fn first_fit_covers_word_edges_capacity_holes_reservations_and_reuse() {
         assert_eq!(frame::used(), 130);
         assert_eq!(frame::alloc(), None);
     }
+
+    // Reversed byte ranges must not claim the page containing both endpoints.
+    frame::init(BASE, BASE + 4 * PAGE);
+    frame::reserve_range(BASE + 100, BASE + 50);
+    assert_eq!(frame::used(), 0, "reversed reservation changed the bitmap");
+
+    frame::reserve_range(BASE + 100, BASE + 100);
+    assert_eq!(frame::used(), 0, "empty reservation changed the bitmap");
+
+    // Compare exact allocated addresses with byte-range intersection, including
+    // clipping, partial pages, repeated reservations and already-held frames.
+    // The high window exercises arithmetic near u64::MAX; enormous input
+    // ranges must finish after visiting at most the eight managed frames.
+    for base in [BASE, (u64::MAX & !(PAGE - 1)) - 8 * PAGE] {
+        let end = base + 8 * PAGE;
+        let bounds = [
+            0,
+            base - 1,
+            base,
+            base + 1,
+            base + PAGE - 1,
+            base + PAGE,
+            base + PAGE + 1,
+            end - 1,
+            end,
+            end + 1,
+            u64::MAX,
+        ];
+        for start in bounds {
+            for stop in bounds {
+                frame::init(base, end);
+                assert_eq!(frame::alloc(), Some(PhysAddr(base)));
+                let reserved = |i: u64| {
+                    start < stop && start < base + (i + 1) * PAGE && base + i * PAGE < stop
+                };
+                let used = (0..8).filter(|&i| i == 0 || reserved(i)).count();
+                frame::reserve_range(start, stop);
+                assert_eq!(frame::used(), used, "range {start:#x}..{stop:#x}");
+                frame::reserve_range(start, stop);
+                assert_eq!(frame::used(), used, "reservation is idempotent");
+                for i in (1..8).filter(|&i| !reserved(i)) {
+                    assert_eq!(frame::alloc(), Some(PhysAddr(base + i * PAGE)));
+                }
+                assert_eq!(frame::alloc(), None);
+                assert_eq!(frame::used(), 8);
+            }
+        }
+    }
+    frame::init(0, 0);
+    frame::reserve_range(0, u64::MAX);
+    assert_eq!(frame::used(), 0);
+    assert_eq!(frame::alloc(), None);
 }
