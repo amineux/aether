@@ -147,24 +147,27 @@ pub fn nframes() -> usize {
     ALLOC.lock().nframes
 }
 
-/// Mark `[start, end)` used so the ELF image is not handed out as frames.
+/// Reserve managed frames intersecting the nonempty byte range `[start, end)`.
+/// Clip before rounding/indexing: malformed ranges are no-ops and work is
+/// bounded by the managed pool, even when the supplied end is `u64::MAX`.
 pub fn reserve_range(phys_start: u64, phys_end: u64) {
-    let mut a = ALLOC.lock();
-    if a.nframes == 0 {
+    if phys_start >= phys_end {
         return;
     }
+    let mut a = ALLOC.lock();
+    let span_end = a.base + a.nframes as u64 * FRAME;
     let start = phys_start.max(a.base);
-    let end = phys_end;
-    let mut addr = start & !(FRAME - 1);
-    while addr < end {
-        if addr >= a.base {
-            let i = ((addr - a.base) / FRAME) as usize;
-            if i < a.nframes && !test(&a.bits, i) {
-                set(&mut a.bits, i);
-                a.used += 1;
-            }
+    let end = phys_end.min(span_end);
+    if start >= end {
+        return;
+    }
+    let first = ((start - a.base) / FRAME) as usize;
+    let past_last = ((end - 1 - a.base) / FRAME) as usize + 1;
+    for i in first..past_last {
+        if !test(&a.bits, i) {
+            set(&mut a.bits, i);
+            a.used += 1;
         }
-        addr += FRAME;
     }
 }
 

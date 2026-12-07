@@ -551,3 +551,14 @@ UDF and never resume after it. The parent must continue, observe no live sibling
 from the retired slot, then create the normal long-lived clone and complete the
 existing IPC, DMA and accelerator protocols. One new unsafe block in /init exists
 only to emit these intentional faulting instructions; the budget records it.
+
+### Bounded physical frame reservations
+
+The kernel frame allocator reserves only managed pages intersecting a nonempty
+half-open byte range. Empty/reversed ranges are no-ops; clipping to the pool
+precedes page indexing, so out-of-pool spans and `u64::MAX` endpoints cannot
+cause an unbounded scan or wrap an address cursor. Repeated reservations retain
+existing allocations and accounting. `drivers/tests/kernel_frame.rs` exercises
+the actual allocator against a byte-intersection oracle at ordinary and high
+physical addresses. This does not add frame ownership checks to `free`, runtime
+address-space teardown, or address-space root reuse.
