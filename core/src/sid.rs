@@ -340,4 +340,191 @@ mod tests {
             assert!(!r.all_ok(), "SidBudgetReport field {i}");
         }
     }
+
+    fn pinned(iommu: &mut IommuMap, cap: &Capability, sid: StreamId, pa: u64) -> PhysAddr {
+        iommu
+            .map(cap, MapRequest::pin_accel(PhysAddr(pa), 0x1000, sid))
+            .unwrap()
+            .iova
+    }
+
+    #[test]
+    fn submit_sid_constants_pack_chiplet_tile_ssid() {
+        let a = StreamId::from_raw(SID_SUBMIT_A);
+        let b = StreamId::from_raw(SID_SUBMIT_B);
+        assert_eq!(
+            (a.chiplet(), a.tile(), a.ssid()),
+            (ChipletId(0), TileId(2), 1)
+        );
+        assert_eq!(
+            (b.chiplet(), b.tile(), b.ssid()),
+            (ChipletId(1), TileId(3), 1)
+        );
+        // Distinct STEs, not two SSIDs on one STE.
+        assert_ne!(a.stream_key(), b.stream_key());
+        assert_eq!(a.with_ssid(0).raw(), SID_SUBMIT_A & !0xff);
+    }
+
+    #[test]
+    fn demos_are_deterministic() {
+        assert_eq!(run_sid_submit_demo(), run_sid_submit_demo());
+        assert_eq!(run_submit_sid_demo(), run_submit_sid_demo());
+        assert_eq!(run_sid_budget_demo(), run_sid_budget_demo());
+    }
+
+    #[test]
+    fn set_sid_refuses_unbound_captured_and_out_of_range_sids() {
+        let mut iommu = IommuMap::new();
+        let cap = mem_cap(1, TenantId(1));
+        let sid = StreamId::from_raw(SID_SUBMIT_A);
+        // Never seen.
+        assert_eq!(iommu.set_sid(&cap, sid), Err(MapError::StreamAbort));
+        assert_eq!(iommu.set_sid_bound(sid), Err(MapError::StreamAbort));
+        // Captured but not bound still aborts.
+        assert_eq!(iommu.capture(sid), Ok(crate::iommu::StreamState::Captured));
+        assert_eq!(iommu.set_sid(&cap, sid), Err(MapError::StreamAbort));
+        // SSID past the CD table is refused before any lookup.
+        let wide = sid.with_ssid(crate::iommu::MAX_CDS as u8);
+        assert_eq!(iommu.set_sid(&cap, wide), Err(MapError::StreamAbort));
+        assert_eq!(iommu.submit_sid(), None);
+    }
+
+    #[test]
+    fn set_sid_requires_memory_map_cap_before_touching_latch() {
+        let mut iommu = IommuMap::new();
+        let cap = mem_cap(1, TenantId(1));
+        let sid = StreamId::from_raw(SID_SUBMIT_A);
+        let _ = pinned(&mut iommu, &cap, sid, 0x0100_0000);
+        let no_map = Capability::new(
+            CapKind::Memory,
+            CapRights(CapRights::READ | CapRights::WRITE),
+            1,
+            TenantId(1),
+        )
+        .with_generation(1);
+        let not_mem = Capability::new(CapKind::Endpoint, CapRights::MEM_FULL, 1, TenantId(1))
+            .with_generation(1);
+        assert_eq!(iommu.set_sid(&no_map, sid), Err(MapError::NoMemoryCap));
+        assert_eq!(iommu.set_sid(&not_mem, sid), Err(MapError::NoMemoryCap));
+        assert_eq!(iommu.submit_sid(), None);
+        // The cap-less path (bind already checked MAP) arms the same latch.
+        assert_eq!(iommu.set_sid_bound(sid), Ok(sid));
+        assert_eq!(iommu.submit_sid(), Some(sid));
+    }
+
+    #[test]
+    fn refused_set_sid_keeps_previously_armed_latch() {
+        let mut iommu = IommuMap::new();
+        let cap_a = mem_cap(1, TenantId(1));
+        let cap_b = mem_cap(2, TenantId(2));
+        let sid_a = StreamId::from_raw(SID_SUBMIT_A);
+        let sid_b = StreamId::from_raw(SID_SUBMIT_B);
+        let iova_a = pinned(&mut iommu, &cap_a, sid_a, 0x0100_0000);
+        let _ = pinned(&mut iommu, &cap_b, sid_b, 0x0180_0000);
+        iommu.set_sid(&cap_a, sid_a).unwrap();
+        // Cross-tenant and unbound SET_SID are refused without re-arming.
+        assert_eq!(iommu.set_sid(&cap_a, sid_b), Err(MapError::CrossTenant));
+        assert_eq!(
+            iommu.set_sid(&cap_a, StreamId::accel(ChipletId(5), TileId(0), 1)),
+            Err(MapError::StreamAbort)
+        );
+        assert_eq!(iommu.submit_sid(), Some(sid_a));
+        assert_eq!(
+            iommu.resolve_submit(sid_a.raw(), iova_a, Some(TenantId(1))),
+            Ok(PhysAddr(0x0100_0000))
+        );
+    }
+
+    #[test]
+    fn submit_path_refusal_order_and_tenant_check() {
+        let mut iommu = IommuMap::new();
+        let cap = mem_cap(1, TenantId(1));
+        let sid = StreamId::from_raw(SID_SUBMIT_A);
+        let iova = pinned(&mut iommu, &cap, sid, 0x0100_0000);
+        // Unarmed beats every other check, including an unknown stream.
+        assert_eq!(
+            iommu.resolve_submit(0xdead_beef, iova, Some(TenantId(9))),
+            Err(MapError::SubmitSid)
+        );
+        assert_eq!(
+            iommu.walk_submit(sid, iova).err(),
+            Some(MapError::SubmitSid)
+        );
+        iommu.set_sid(&cap, sid).unwrap();
+        // Armed: a different SSID on the same STE is still the wrong stream.
+        let sibling = sid.with_ssid(2);
+        assert_eq!(
+            iommu.resolve_submit(sibling.raw(), iova, None),
+            Err(MapError::WrongStream)
+        );
+        assert_eq!(
+            iommu.walk_submit(sibling, iova).err(),
+            Some(MapError::WrongStream)
+        );
+        // Matching SID but a foreign tenant claim is refused.
+        assert_eq!(
+            iommu.resolve_submit(sid.raw(), iova, Some(TenantId(2))),
+            Err(MapError::CrossTenant)
+        );
+        assert_eq!(
+            iommu.walk_submit(sid, iova).map(|w| w.pa),
+            Ok(PhysAddr(0x0100_0000))
+        );
+    }
+
+    #[test]
+    fn unbind_cd_returns_budget_and_drops_matching_latch() {
+        let mut iommu = IommuMap::new();
+        let cap = mem_cap(1, TenantId(1));
+        let sids: [StreamId; SID_BUDGET_PER_TENANT] =
+            core::array::from_fn(|i| StreamId::accel(ChipletId(0), TileId(i as u16), 1));
+        for &sid in &sids {
+            iommu.bind_stream(&cap, sid).unwrap();
+        }
+        iommu.set_sid(&cap, sids[0]).unwrap();
+        // Dropping a CD that is not armed leaves the latch alone.
+        iommu.unbind_cd(sids[1]).unwrap();
+        assert_eq!(iommu.submit_sid(), Some(sids[0]));
+        assert_eq!(iommu.sid_budget_left(TenantId(1)), 1);
+        // Dropping the armed CD clears the latch and frees another slot.
+        iommu.unbind_cd(sids[0]).unwrap();
+        assert_eq!(iommu.submit_sid(), None);
+        assert_eq!(iommu.sid_budget_left(TenantId(1)), 2);
+        assert_eq!(iommu.unbind_cd(sids[0]), Err(MapError::NotMapped));
+        // Freed budget is reusable.
+        for t in 10..12 {
+            assert!(iommu
+                .bind_stream(&cap, StreamId::accel(ChipletId(1), TileId(t), 1))
+                .is_ok());
+        }
+        assert_eq!(iommu.sid_budget_left(TenantId(1)), 0);
+    }
+
+    #[test]
+    fn flr_drops_all_ssids_on_ste_and_latch_but_not_peer() {
+        let mut iommu = IommuMap::new();
+        let cap_a = mem_cap(1, TenantId(1));
+        let cap_b = mem_cap(2, TenantId(2));
+        let sid_a = StreamId::from_raw(SID_SUBMIT_A);
+        let sid_b = StreamId::from_raw(SID_SUBMIT_B);
+        let iova_a = pinned(&mut iommu, &cap_a, sid_a, 0x0100_0000);
+        iommu.bind_stream(&cap_a, sid_a.with_ssid(3)).unwrap();
+        let iova_b = pinned(&mut iommu, &cap_b, sid_b, 0x0180_0000);
+        assert_eq!(iommu.tenant_sid_count(TenantId(1)), 2);
+        // Arm a sibling SSID: FLR is keyed on the STE, so it clears too.
+        iommu.set_sid(&cap_a, sid_a.with_ssid(3)).unwrap();
+        iommu.flr(sid_a).unwrap();
+        assert_eq!(iommu.submit_sid(), None);
+        assert_eq!(iommu.tenant_sid_count(TenantId(1)), 0);
+        assert!(!iommu.is_bound(sid_a));
+        assert_eq!(iommu.walk(sid_a, iova_a).err(), Some(MapError::StreamAbort));
+        assert_eq!(iommu.flr(sid_a), Err(MapError::NotMapped));
+        // Tenant B's STE, pin and budget are untouched.
+        assert_eq!(iommu.tenant_sid_count(TenantId(2)), 1);
+        iommu.set_sid(&cap_b, sid_b).unwrap();
+        assert_eq!(
+            iommu.resolve_submit(sid_b.raw(), iova_b, None),
+            Ok(PhysAddr(0x0180_0000))
+        );
+    }
 }
