@@ -223,7 +223,7 @@ fn install_identity_idt() {
     write_idt_gate(6, tramp_pa(kpti_isr_6), false);
     write_idt_gate(8, tramp_pa(kpti_isr_8), true);
     write_idt_gate(13, tramp_pa(kpti_isr_13), true);
-    write_idt_gate(14, tramp_pa(kpti_isr_14), true);
+    write_idt_gate(14, tramp_pa(kpti_isr_14), false);
     write_idt_gate(32, tramp_pa(kpti_isr_32), false);
     write_idt_gate(33, tramp_pa(kpti_isr_33), false);
     write_idt_gate(48, tramp_pa(kpti_isr_48), false);

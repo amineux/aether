@@ -393,6 +393,23 @@ after slot reuse. This exceeds the table capacity. Host tests exercise exact
 handle matching, generation/overlap/wrap guards and repeated CpuQueue retirement
 with stale wake refusal. Root-reuse cleanup remains required before process roots
 can be recycled.
+Ordinary user memory faults can now retire a clone through the same shared-root
+policy (status 257): x86 user #PF after COW repair fails, RISC-V synchronous
+instruction/load/store page faults, and AArch64 lower-EL instruction/data aborts
+with translation/permission FSCs. Saved privilege must identify userspace. x86
+reserved-bit and unsupported syndrome bits, RISC-V access faults/interrupts and
+Arm same-EL/external/alignment aborts remain excluded. Both x86 #PF IDTs use
+interrupt gates to preserve the IRQ-masked BSP retirement contract. Kernel and
+last-root faults gain no new recovery path. Shared pages/caps/DMA remain live;
+there is no root recycling, process cleanup or general availability guarantee.
+
+All seven boot gates additionally require three real user clones to fault on
+read, write and instruction fetch of an address without user permission, after
+slot reuse. Each must disappear from the same-root liveness count while the
+parent stays alive; subsequent IPC/DMA/accelerator and existing COW gates remain
+required. Host tests exhaustively check saved privilege, cause/class and syndrome
+refusals using the exact predicates compiled into the trap handlers.
+
 Treat isolation as “the cap tables + Soft SMMU + task-local
 USER leaves do the right thing” — which is the part we can unit-test
 and boot-test today — not “the hardware cannot cheat.” The kernel

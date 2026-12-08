@@ -165,8 +165,14 @@ address-space teardown. SYS_EXIT (9) still shuts down the guest.
 A user clone's native illegal-instruction trap can use the same shared-root
 retirement path (diagnostic status 256). It never resumes the faulting caller;
 the old TID is invalidated and stack reuse follows the same later-trap rules; shared resources stay with live siblings.
-Only saved user-mode #UD / scause 2 / AArch64 EC 0 are eligible. Kernel faults,
-other exceptions and last-root faults keep their prior behavior. This adds no
+Saved user-mode #UD / scause 2 / AArch64 EC 0 remain eligible. Ordinary user
+memory faults also use this path (diagnostic status 257): x86 #PF with U/S set
+and only P/W/U/I-D syndrome bits, RISC-V synchronous instruction/load/store
+page faults (12/13/15), and AArch64 lower-EL instruction/data aborts (EC 0x20/0x24)
+with translation/permission FSCs. x86 COW repair is attempted first; both normal
+and KPTI #PF gates mask IRQs during retirement. Kernel-origin faults, x86
+reserved-bit/unsupported syndromes, RISC-V access faults, Arm external/alignment
+aborts, other exceptions and last-root faults keep their prior behavior. This adds no
 syscall, join API, active-root teardown or general fault isolation guarantee.
 
 `SYS_CLONE` is a **documented subset**, not Linux `clone` and not
