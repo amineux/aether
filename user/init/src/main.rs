@@ -12,8 +12,9 @@ use core::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use aether_core::demo::DEMO_B;
 use aether_core::sysnr::{
     UserAccelJob, UserCompletion, UserIpcMsg, INIT_EP_CPTR, INIT_QUEUE_CPTR, MMAP_GROW_WORD,
-    SYS_THREAD_EXIT, SYS_EP_CLOSE, SYS_CAP_REVOKE, SYS_CAP_GRANT, SYS_ACCEL_SUBMIT, SYS_ACCEL_WAIT, SYS_ARENA_ALLOC, SYS_CLONE, SYS_DEBUG_PRINT, SYS_EXIT,
-    SYS_MAP, SYS_MMAP, SYS_RECV, SYS_SEND, SYS_UNMAP, SYS_YIELD,
+    SYS_ACCEL_SUBMIT, SYS_ACCEL_WAIT, SYS_ARENA_ALLOC, SYS_CAP_GRANT, SYS_CAP_REVOKE, SYS_CLONE,
+    SYS_DEBUG_PRINT, SYS_EP_CLOSE, SYS_EXIT, SYS_MAP, SYS_MMAP, SYS_RECV, SYS_SEND,
+    SYS_THREAD_EXIT, SYS_UNMAP, SYS_YIELD,
 };
 #[cfg(target_arch = "x86_64")]
 use aether_core::sysnr::{COW_PRIVATE_WORD, COW_TEMPLATE_WORD, USER_COW_BASE};
@@ -419,6 +420,70 @@ fn user_fault_probe() -> bool {
     true
 }
 
+static MEMORY_FAULT_KIND: AtomicU64 = AtomicU64::new(0);
+static MEMORY_FAULT_STARTED: AtomicU64 = AtomicU64::new(0);
+static MEMORY_FAULT_RETURNED: AtomicU64 = AtomicU64::new(0);
+
+extern "C" fn memory_faulting_thread(tid: u64) -> ! {
+    MEMORY_FAULT_STARTED.store(tid, Ordering::Release);
+    let kind = MEMORY_FAULT_KIND.load(Ordering::Acquire);
+    // SAFETY: Intentional invalid accesses in a disposable user clone. Use
+    // assembly so no invalid Rust pointer is dereferenced or called. This
+    // address has no user permission; the shared-root parent must survive.
+    unsafe {
+        #[cfg(target_arch = "x86_64")]
+        match kind {
+            0 => {
+                core::arch::asm!("mov rax, qword ptr [{addr}]", addr = in(reg) 0x1000u64, out("rax") _, options(nostack))
+            }
+            1 => {
+                core::arch::asm!("mov qword ptr [{addr}], 1", addr = in(reg) 0x1000u64, options(nostack))
+            }
+            _ => core::arch::asm!("jmp {addr}", addr = in(reg) 0x1000u64, options(nostack)),
+        }
+        #[cfg(target_arch = "riscv64")]
+        match kind {
+            0 => core::arch::asm!("ld zero, 0({addr})", addr = in(reg) 0x1000u64, options(nostack)),
+            1 => core::arch::asm!("sd zero, 0({addr})", addr = in(reg) 0x1000u64, options(nostack)),
+            _ => core::arch::asm!("jr {addr}", addr = in(reg) 0x1000u64, options(nostack)),
+        }
+        #[cfg(target_arch = "aarch64")]
+        match kind {
+            0 => core::arch::asm!("ldr xzr, [{addr}]", addr = in(reg) 0x1000u64, options(nostack)),
+            1 => core::arch::asm!("str xzr, [{addr}]", addr = in(reg) 0x1000u64, options(nostack)),
+            _ => core::arch::asm!("br {addr}", addr = in(reg) 0x1000u64, options(nostack)),
+        }
+    }
+    MEMORY_FAULT_RETURNED.store(1, Ordering::Release);
+    loop {
+        yield_now();
+    }
+}
+
+fn user_memory_fault_probe() -> bool {
+    let top = (core::ptr::addr_of_mut!(FAULT_STACK) as *mut u8)
+        .wrapping_add(core::mem::size_of::<ChildStack>()) as u64;
+    for kind in 0..3 {
+        MEMORY_FAULT_KIND.store(kind, Ordering::Release);
+        MEMORY_FAULT_STARTED.store(0, Ordering::Release);
+        let tid = sys(SYS_CLONE, memory_faulting_thread as usize as u64, top, 0);
+        if tid <= 0 {
+            return false;
+        }
+        for _ in 0..32 {
+            yield_now();
+        }
+        if MEMORY_FAULT_STARTED.load(Ordering::Acquire) != tid as u64
+            || MEMORY_FAULT_RETURNED.load(Ordering::Acquire) != 0
+            || sys(SYS_THREAD_EXIT, 0, 0, 0) != -4
+        {
+            return false;
+        }
+    }
+    debug_print(b"[init] read/write/execute fault clones retired; parent alive\r\n");
+    true
+}
+
 static RECYCLE_STARTED: AtomicU64 = AtomicU64::new(0);
 static RECYCLE_RETURNED: AtomicU64 = AtomicU64::new(0);
 
@@ -735,6 +800,10 @@ pub extern "C" fn _start() -> ! {
     }
     if !thread_reuse_probe() {
         debug_print(b"[init] thread slot reuse FAIL\r\n");
+        exit(1);
+    }
+    if !user_memory_fault_probe() {
+        debug_print(b"[init] memory fault containment FAIL\r\n");
         exit(1);
     }
     if !spawn_user_thread() {
