@@ -1,6 +1,6 @@
 # Error-coverage allowlist: the 7 entries, one page
 
-Re-measured on `817c4e1131` (2026-12-07), using the error-coverage test below. Aether has **153** `*Error`
+Re-measured on `b6f25e6813` (2026-12-08), using the error-coverage test below. Aether has **153** `*Error`
 variants in core/hal/drivers/kernel. **146** are named by a host test, demo or
 red-team line. The other **7** sit in
 [`core/tests/error_coverage_allowlist.txt`](../../core/tests/error_coverage_allowlist.txt),
