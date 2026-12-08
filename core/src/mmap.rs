@@ -155,10 +155,9 @@ pub(crate) fn push_usable(map: &mut MemoryMap, start: u64, len: u64) {
     let Some(mut r) = PhysRegion::new(start, end) else {
         return;
     };
-    if map.n_usable >= MAX_REGIONS {
-        return;
-    }
     // Merge with an overlapping / adjacent region if we already have one.
+    // Merging never needs a new slot, so it runs before the full-table drop:
+    // a range that extends a kept region is not lost when the table is full.
     for i in 0..map.n_usable {
         let e = map.usable[i];
         if r.end >= e.start && e.end >= r.start {
@@ -169,6 +168,10 @@ pub(crate) fn push_usable(map: &mut MemoryMap, start: u64, len: u64) {
             compact_overlaps(map);
             return;
         }
+    }
+    // Only a disjoint range needs a slot; past MAX_REGIONS it is dropped.
+    if map.n_usable >= MAX_REGIONS {
+        return;
     }
     map.usable[map.n_usable] = r;
     map.n_usable += 1;
@@ -329,7 +332,10 @@ fn parse_mb2_mmap_tag(tag: &[u8]) -> Result<MemoryMap, MmapError> {
     // The known record is 24 bytes including its reserved word. Future
     // versions may extend it, but the stride remains a multiple of eight.
     // entry_version and reserved fields are intentionally not restricted.
-    if entry_size < 24 || !entry_size.is_multiple_of(8) || !(tag.len() - 16).is_multiple_of(entry_size) {
+    if entry_size < 24
+        || !entry_size.is_multiple_of(8)
+        || !(tag.len() - 16).is_multiple_of(entry_size)
+    {
         return Err(MmapError::Truncated);
     }
     let mut map = MemoryMap::empty(MapSource::Multiboot2);
@@ -645,10 +651,7 @@ mod tests {
         let planned = plan_frames(&map);
         assert_eq!(planned.n_usable, 1);
         assert_eq!(planned.usable[0].start, BOOT_RESERVE_FLOOR);
-        assert_eq!(
-            planned.usable[0].end,
-            BOOT_RESERVE_FLOOR + FRAME_CAP_BYTES
-        );
+        assert_eq!(planned.usable[0].end, BOOT_RESERVE_FLOOR + FRAME_CAP_BYTES);
     }
 
     #[test]
@@ -674,5 +677,245 @@ mod tests {
         w32(&mut info, 8, 64 * 1024);
         let map = parse_boot_mmap(MB1_BOOT_MAGIC, &info, &[]).unwrap();
         assert_eq!(map.source, MapSource::Multiboot1MemUpper);
+    }
+
+    /// `MAX_REGIONS` disjoint 4 KiB ranges, one page apart, from 0x10_0000.
+    fn full_map() -> MemoryMap {
+        let mut map = MemoryMap::empty(MapSource::Multiboot1);
+        for i in 0..MAX_REGIONS as u64 {
+            push_usable(&mut map, 0x10_0000 + i * 0x2000, 0x1000);
+        }
+        assert_eq!(map.n_usable, MAX_REGIONS);
+        map
+    }
+
+    #[test]
+    fn full_map_still_merges_overlapping_and_adjacent_ranges() {
+        let mut map = full_map();
+        let before = map;
+        // A 17th disjoint range has no slot and is dropped.
+        push_usable(&mut map, 0x8000_0000, 0x1000);
+        assert_eq!(map, before);
+        // Extending a kept region needs no slot and must not be lost.
+        push_usable(&mut map, 0x10_1000, 0x800);
+        assert_eq!(map.n_usable, MAX_REGIONS);
+        assert_eq!(
+            map.usable[0],
+            PhysRegion::new(0x10_0000, 0x10_1800).unwrap()
+        );
+        // Filling the hole between regions 0 and 1 folds them and frees a slot.
+        push_usable(&mut map, 0x10_1800, 0x800);
+        assert_eq!(map.n_usable, MAX_REGIONS - 1);
+        assert!(map
+            .regions()
+            .contains(&PhysRegion::new(0x10_0000, 0x10_3000).unwrap()));
+        push_usable(&mut map, 0x8000_0000, 0x1000);
+        assert_eq!(map.n_usable, MAX_REGIONS);
+    }
+
+    #[test]
+    fn mb1_split_ram_past_max_regions_keeps_contiguous_tail() {
+        // Firmware may split contiguous RAM into many adjacent entries. With
+        // MAX_REGIONS disjoint holes kept, adjacent tails still extend them.
+        let n = MAX_REGIONS + 4;
+        let mut mmap = vec![0u8; n * 24];
+        let mut o = 0;
+        for i in 0..MAX_REGIONS as u64 {
+            o += mb1_entry(
+                &mut mmap,
+                o,
+                0x10_0000 + i * 0x2000,
+                0x1000,
+                REGION_AVAILABLE,
+            );
+        }
+        for i in 0..4u64 {
+            o += mb1_entry(&mut mmap, o, 0x10_1000 + i * 0x100, 0x100, REGION_AVAILABLE);
+        }
+        let map = parse_multiboot1_mmap(&mmap[..o]).unwrap();
+        assert_eq!(map.n_entries, n);
+        assert_eq!(map.n_usable, MAX_REGIONS);
+        assert_eq!(
+            map.usable[0],
+            PhysRegion::new(0x10_0000, 0x10_1400).unwrap()
+        );
+    }
+
+    #[test]
+    fn push_usable_ignores_empty_and_wrapping_ranges() {
+        let mut map = MemoryMap::empty(MapSource::Fdt);
+        push_usable(&mut map, 0x1000, 0);
+        push_usable(&mut map, u64::MAX - 0xFFF, 0x2000);
+        assert!(map.is_empty());
+        // Ending exactly at u64::MAX does not wrap.
+        push_usable(&mut map, u64::MAX - 0xFFF, 0xFFF);
+        assert_eq!(
+            map.regions(),
+            &[PhysRegion::new(u64::MAX - 0xFFF, u64::MAX).unwrap()]
+        );
+    }
+
+    #[test]
+    fn push_usable_bridge_folds_every_touched_region() {
+        let mut map = MemoryMap::empty(MapSource::Multiboot1);
+        push_usable(&mut map, 0x4_0000, 0x1_0000);
+        push_usable(&mut map, 0x0, 0x1_0000);
+        push_usable(&mut map, 0x2_0000, 0x1_0000);
+        push_usable(&mut map, 0x8_0000, 0x1000);
+        assert_eq!(map.n_usable, 4);
+        // Overlaps the middle region, then reaches both neighbours.
+        push_usable(&mut map, 0x8000, 0x3_8000);
+        let mut got: Vec<_> = map.regions().to_vec();
+        got.sort_by_key(|r| r.start);
+        assert_eq!(
+            got,
+            [
+                PhysRegion::new(0, 0x5_0000).unwrap(),
+                PhysRegion::new(0x8_0000, 0x8_1000).unwrap()
+            ]
+        );
+        // Fully contained range changes nothing.
+        let before = map;
+        push_usable(&mut map, 0x1_0000, 0x1000);
+        assert_eq!(map, before);
+    }
+
+    #[test]
+    fn clip_window_intersects_and_keeps_entry_count_and_source() {
+        let mut map = MemoryMap::empty(MapSource::Multiboot2);
+        map.n_entries = 7;
+        push_usable(&mut map, 0x1000, 0x3000); // [0x1000, 0x4000)
+        push_usable(&mut map, 0x8000, 0x2000); // [0x8000, 0xA000)
+        let c = clip_window(&map, 0x2000, 0x9000);
+        assert_eq!(c.source, MapSource::Multiboot2);
+        assert_eq!(c.n_entries, 7);
+        assert_eq!(
+            c.regions(),
+            &[
+                PhysRegion::new(0x2000, 0x4000).unwrap(),
+                PhysRegion::new(0x8000, 0x9000).unwrap()
+            ]
+        );
+        // Window between regions, touching edges, empty or inverted window.
+        for (lo, hi) in [
+            (0x4000, 0x8000),
+            (0x5000, 0x5000),
+            (0x9000, 0x2000),
+            (0xA000, u64::MAX),
+        ] {
+            let c = clip_window(&map, lo, hi);
+            assert!(c.is_empty(), "[{lo:#x}, {hi:#x})");
+            assert_eq!(c.n_entries, 7);
+        }
+        let below = clip_below(&map, 0x3000);
+        assert_eq!(below.n_entries, 7);
+        assert_eq!(below.regions()[0], PhysRegion::new(0x3000, 0x4000).unwrap());
+        assert!(clip_below(&map, 0xA000).is_empty());
+    }
+
+    #[test]
+    fn plan_frames_window_caps_from_lowest_kept_byte() {
+        let mut map = MemoryMap::empty(MapSource::Fdt);
+        push_usable(&mut map, 0x4000_0000, 0x1000_0000); // 256 MiB
+        let floor = 0x4020_0000;
+        let p = plan_frames_window(&map, floor, 0x8000_0000);
+        assert_eq!(
+            p.regions(),
+            &[PhysRegion::new(floor, floor + FRAME_CAP_BYTES).unwrap()]
+        );
+        // A region far above the first kept byte falls outside the cap.
+        let mut map = MemoryMap::empty(MapSource::Fdt);
+        push_usable(&mut map, 0x4000_0000, 0x1000);
+        push_usable(&mut map, 0x4000_0000 + FRAME_CAP_BYTES, 0x1000);
+        let p = plan_frames_window(&map, 0, u64::MAX);
+        assert_eq!(
+            p.regions(),
+            &[PhysRegion::new(0x4000_0000, 0x4000_1000).unwrap()]
+        );
+        assert!(plan_frames_window(&map, 0x4000_0000, 0x4000_0000).is_empty());
+        // x86 plan: all of full_map lies below the 16 MiB boot floor.
+        assert!(plan_frames(&full_map()).is_empty());
+    }
+
+    #[test]
+    fn span_is_min_start_max_end_regardless_of_order() {
+        assert_eq!(span(&MemoryMap::empty(MapSource::Multiboot1)), None);
+        let mut map = MemoryMap::empty(MapSource::Multiboot1);
+        push_usable(&mut map, 0x9000, 0x1000);
+        push_usable(&mut map, 0x1000, 0x1000);
+        push_usable(&mut map, 0x5000, 0x1000);
+        assert_eq!(span(&map), Some((0x1000, 0xA000)));
+    }
+
+    #[test]
+    fn mb1_entry_size_bounds_and_extended_entries() {
+        // size < 20 cannot hold base/len/type.
+        let mut mmap = [0u8; 24];
+        mb1_entry(&mut mmap, 0, 0x1000, 0x1000, REGION_AVAILABLE);
+        w32(&mut mmap, 0, 19);
+        assert_eq!(
+            parse_multiboot1_mmap(&mmap).unwrap_err(),
+            MmapError::Truncated
+        );
+        // size past the end of the buffer.
+        w32(&mut mmap, 0, 24);
+        assert_eq!(
+            parse_multiboot1_mmap(&mmap).unwrap_err(),
+            MmapError::Truncated
+        );
+        // A larger `size` skips the extra bytes to the next entry.
+        let mut mmap = [0u8; 52];
+        mb1_entry(&mut mmap, 0, 0x1000, 0x1000, REGION_AVAILABLE);
+        w32(&mut mmap, 0, 24);
+        mb1_entry(&mut mmap, 28, 0x8000, 0x1000, REGION_AVAILABLE);
+        let map = parse_multiboot1_mmap(&mmap).unwrap();
+        assert_eq!(map.n_entries, 2);
+        assert_eq!(map.regions()[1], PhysRegion::new(0x8000, 0x9000).unwrap());
+        // Trailing bytes too short for a size word after a valid entry.
+        let mut mmap = [0u8; 27];
+        mb1_entry(&mut mmap, 0, 0x1000, 0x1000, REGION_AVAILABLE);
+        assert_eq!(
+            parse_multiboot1_mmap(&mmap).unwrap_err(),
+            MmapError::Truncated
+        );
+    }
+
+    #[test]
+    fn mb1_info_header_and_flag_precedence() {
+        assert_eq!(
+            parse_multiboot1(&[0u8; MB1_INFO_MIN - 1], &[]).unwrap_err(),
+            MmapError::Truncated
+        );
+        let mut info = [0u8; MB1_INFO_MIN];
+        // MMAP flag with no mmap bytes is NoMmap, not a mem_upper fallback.
+        w32(&mut info, 0, MB1_FLAG_MEM | MB1_FLAG_MMAP);
+        w32(&mut info, 8, 1024);
+        assert_eq!(parse_multiboot1(&info, &[]).unwrap_err(), MmapError::NoMmap);
+        // Cmdline flag alone carries no memory information.
+        w32(&mut info, 0, MB1_FLAG_CMDLINE);
+        assert_eq!(parse_multiboot1(&info, &[]).unwrap_err(), MmapError::NoMmap);
+        // Largest mem_upper does not overflow.
+        w32(&mut info, 0, MB1_FLAG_MEM);
+        w32(&mut info, 8, u32::MAX);
+        let map = parse_multiboot1(&info, &[]).unwrap();
+        assert_eq!(map.n_entries, 1);
+        assert_eq!(map.usable[0].len(), u32::MAX as u64 * 1024);
+    }
+
+    #[test]
+    fn map_source_names_are_distinct() {
+        let all = [
+            MapSource::Multiboot1,
+            MapSource::Multiboot1MemUpper,
+            MapSource::Multiboot2,
+            MapSource::Multiboot2MemUpper,
+            MapSource::Fdt,
+        ];
+        for (i, a) in all.iter().enumerate() {
+            for b in &all[i + 1..] {
+                assert_ne!(a.name(), b.name());
+            }
+        }
+        assert_eq!(MapSource::Fdt.name(), "fdt");
     }
 }
