@@ -91,7 +91,7 @@ pub fn init() {
     set_gate(6, isr_stub_6, false);
     set_gate(8, isr_stub_8, true);
     set_gate(13, isr_stub_13, true);
-    set_gate(14, isr_stub_14, true);
+    set_gate(14, isr_stub_14, false);
     set_gate(32, isr_stub_32, false);
     set_gate(33, isr_stub_33, false);
     set_gate(49, isr_stub_49, false);
@@ -101,7 +101,9 @@ pub fn init() {
     crate::arch::x86_64::softnpu_irq::init();
     load();
     irq::enable();
-    crate::println!("[boot] IDT loaded, PIC remapped (IRQ0-15 -> 32-47), SoftNPU IPI vec 49, SMP IPI vec 48");
+    crate::println!(
+        "[boot] IDT loaded, PIC remapped (IRQ0-15 -> 32-47), SoftNPU IPI vec 49, SMP IPI vec 48"
+    );
 }
 
 fn remap_pic() {
@@ -210,7 +212,7 @@ pub extern "C" fn isr_dispatch(frame: &mut InterruptFrame) {
             crate::arch::x86_64::apic::eoi();
         }
         0..=31 => {
-            if frame.vec == 14
+            if crate::user_fault::x86_memory(frame.cs, frame.vec, frame.err)
                 && crate::mm::paging::handle_user_cow(read_cr2(), frame.err)
             {
                 return;
@@ -220,6 +222,12 @@ pub extern "C" fn isr_dispatch(frame: &mut InterruptFrame) {
                 && crate::task::exit_user_thread(frame, 256)
             {
                 crate::console::write_str("[fault] retired user illegal-instruction thread\r\n");
+                return;
+            }
+            if crate::user_fault::x86_memory(frame.cs, frame.vec, frame.err)
+                && crate::task::exit_user_thread(frame, 257)
+            {
+                crate::console::write_str("[fault] retired user memory-fault thread\r\n");
                 return;
             }
             crate::console::write_str("[fault] vec=");

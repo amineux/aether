@@ -113,12 +113,24 @@ pub extern "C" fn trap_dispatch(frame: &mut InterruptFrame) {
             crate::console::write_str("[fault] retired user illegal-instruction thread\r\n");
             return;
         }
+        if crate::user_fault::riscv_memory(frame.sstatus, frame.scause)
+            && crate::task::exit_user_thread(frame, 257)
+        {
+            crate::console::write_str("[fault] retired user memory-fault thread\r\n");
+            return;
+        }
         crate::console::write_str("[fault] scause=");
         crate::console::write_hex(frame.scause);
         crate::console::write_str(" sepc=");
         crate::console::write_hex(frame.sepc);
         crate::console::nl();
-        if code == 2 || code == 1 || code == 5 || code == 7 || code == 12 || code == 13 || code == 15
+        if code == 2
+            || code == 1
+            || code == 5
+            || code == 7
+            || code == 12
+            || code == 13
+            || code == 15
         {
             crate::arch::riscv64::idle();
         }
