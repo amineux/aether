@@ -16,6 +16,7 @@ fn allocation_failures<const N: usize>() {
             },
             |p| freed.borrow_mut().push(p),
             |_| panic!("partial allocation must not start building"),
+            |_, _| panic!("partial allocation must not record ownership"),
         );
         assert_eq!(result, None);
         assert_eq!(attempted.get(), fail + 1);
@@ -57,6 +58,7 @@ fn late_validation_refusal_releases_all_private_frames_after_building() {
             private.borrow_mut().copy_from_slice(&borrowed);
             None
         },
+        |_, _| panic!("failed build must not record ownership"),
     );
     assert_eq!(result, None);
     assert_eq!(*private.borrow(), borrowed);
@@ -77,6 +79,11 @@ fn success_transfers_complete_owned_set_without_calling_free() {
         |owned| {
             assert_eq!(owned, frames);
             Some(owned[0])
+        },
+        |root, owned| {
+            assert_eq!(root, frames[0]);
+            assert_eq!(owned, frames);
+            true
         },
     );
     assert_eq!(allocated, 4);

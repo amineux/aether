@@ -579,3 +579,21 @@ existing allocations and accounting. `drivers/tests/kernel_frame.rs` exercises
 the actual allocator against a byte-intersection oracle at ordinary and high
 physical addresses. This does not add frame ownership checks to `free`, runtime
 address-space teardown, or address-space root reuse.
+
+### Initial private page-table ownership
+
+Each boot-root constructor now records its freshly allocated private tables
+before returning the root or registering an x86 PCID. The bounded record holds
+eight roots with up to four initial tables each (x86: four; RISC-V/AArch64: two).
+It accepts only complete, distinct aligned frame sets containing their root;
+unknown/duplicate roots, cross-root overlap and exhausted metadata refuse
+without changing earlier records. A record refusal after native table building
+returns every new private frame, in reverse order, before publication.
+
+Copied kernel/image/trampoline pointers are borrowed and are never inferred as
+owned tables. The record has no removal or root-reuse API. It is deliberately
+incomplete: later mmap/COW tables/data, image reservations, shared capabilities,
+DMA pins and TLB/PCID lifetime still need ownership and quiescence protocols
+before last-root teardown can be implemented. No active address space is freed.
+Host tests exercise the exact registry/build path; all seven boot gates require
+initial ownership records and native metadata-refusal rollback selfchecks.
