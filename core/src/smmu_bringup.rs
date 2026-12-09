@@ -95,12 +95,11 @@ pub fn replay_jsonl(script: &str) -> Result<SoftSmmuDump, BringupError> {
         let sid = parse_sid(line, step_no)?;
         let expect = json_str(line, "expect");
         match op {
-            "capture" => {
-                let st = iommu
-                    .capture(sid)
-                    .map_err(|e| BringupError::new(step_no, BringupErrorKind::Map(e)))?;
-                expect_state(step_no, expect, st)?;
-            }
+            "capture" => match (iommu.capture(sid), expect) {
+                (Ok(st), _) => expect_state(step_no, expect, st)?,
+                (Err(e), Some(exp)) => expect_err(step_no, exp, e)?,
+                (Err(e), None) => return Err(BringupError::new(step_no, BringupErrorKind::Map(e))),
+            },
             "bind_stream" | "bind_nested" => {
                 let with_cap = json_bool(line, "with_cap").unwrap_or(true);
                 let used = if with_cap { &cap } else { &no_map };
@@ -190,6 +189,16 @@ pub fn replay_jsonl(script: &str) -> Result<SoftSmmuDump, BringupError> {
                 let iova = walk_addr(line, last_iova, step_no)?;
                 match iommu.resolve_ats(sid.raw(), iova) {
                     Ok(pa) => {
+                        // An expected error (or a different PA) must not pass
+                        // just because the resolve succeeded.
+                        if let Some(exp) = expect {
+                            if exp != "ok" && parse_hex(exp) != Some(pa.0) {
+                                return Err(BringupError::new(
+                                    step_no,
+                                    BringupErrorKind::ExpectMismatch,
+                                ));
+                            }
+                        }
                         if let Some(exp_pa) = json_hex(line, "expect_pa") {
                             if pa.0 != exp_pa {
                                 return Err(BringupError::new(
@@ -210,6 +219,9 @@ pub fn replay_jsonl(script: &str) -> Result<SoftSmmuDump, BringupError> {
                 let dropped = iommu
                     .invalidate(cmd)
                     .map_err(|e| BringupError::new(step_no, BringupErrorKind::Map(e)))?;
+                if matches!(expect, Some(exp) if exp != "ok") {
+                    return Err(BringupError::new(step_no, BringupErrorKind::ExpectMismatch));
+                }
                 if let Some(n) = json_u32(line, "expect_dropped") {
                     if dropped != n {
                         return Err(BringupError::new(step_no, BringupErrorKind::ExpectMismatch));
@@ -267,8 +279,11 @@ fn parse_sid(line: &str, step: u32) -> Result<StreamId, BringupError> {
             "cp" => Ok(kit_cp_sid()),
             "iree" => Ok(kit_iree_sid()),
             "wrong" => Ok(kit_wrong_sid()),
+            // A SID wider than 32 bits is refused, not truncated onto
+            // whatever SID its low bits name.
             _ => parse_hex(name)
-                .map(|v| StreamId::from_raw(v as u32))
+                .and_then(|v| u32::try_from(v).ok())
+                .map(StreamId::from_raw)
                 .ok_or(BringupError::new(step, BringupErrorKind::MissingField)),
         };
     }
@@ -340,9 +355,16 @@ fn json_str_dyn<'a>(line: &'a str, key: &str) -> Option<&'a str> {
 }
 
 fn json_after<'a>(line: &'a str, needle: &str) -> Option<&'a str> {
-    let i = line.find(needle)?;
-    let rest = line[i + needle.len()..].trim_start();
-    let rest = rest.strip_prefix(':')?.trim_start();
+    // The needle may first appear as a string *value* (`"addr": "iova"`);
+    // only an occurrence followed by `:` is the key.
+    let mut from = 0;
+    let rest = loop {
+        let i = from + line[from..].find(needle)?;
+        from = i + needle.len();
+        if let Some(r) = line[from..].trim_start().strip_prefix(':') {
+            break r.trim_start();
+        }
+    };
     if let Some(s) = rest.strip_prefix('"') {
         let end = s.find('"')?;
         Some(&s[..end])
@@ -714,5 +736,268 @@ mod tests {
         assert!(SCRIPT.contains("\"op\": \"invalidate\""));
         assert!(SCRIPT.contains("\"cmd\": \"Ats\""));
         assert!(SCRIPT.contains("bind_nested"));
+    }
+
+    /// Bind the kit CP SID nested and pin the kit page (script steps 4-5).
+    const BOUND_AND_MAPPED: &str = concat!(
+        "{\"step\": 1, \"op\": \"bind_nested\", \"sid\": \"cp\", \"expect\": \"Bound\"}\n",
+        "{\"step\": 2, \"op\": \"map\", \"sid\": \"cp\", \"expect\": \"ok\"}\n",
+    );
+
+    fn with_step(line: &str) -> String {
+        let mut s = String::from(BOUND_AND_MAPPED);
+        s.push_str(line);
+        s
+    }
+
+    #[test]
+    fn resolve_ats_success_does_not_satisfy_an_expected_error() {
+        let err = |line: &str| replay_jsonl(&with_step(line)).unwrap_err();
+        let ok = |line: &str| replay_jsonl(&with_step(line)).is_ok();
+        // Before: a successful resolve ignored `expect` entirely, so a
+        // script expecting a refusal passed when the ATS resolved.
+        assert_eq!(
+            err("{\"step\": 3, \"op\": \"resolve_ats\", \"sid\": \"cp\", \"expect\": \"StreamAbort\"}"),
+            BringupError::new(3, BringupErrorKind::ExpectMismatch)
+        );
+        assert_eq!(
+            err("{\"step\": 3, \"op\": \"resolve_ats\", \"sid\": \"cp\", \"expect\": \"0x2000\"}"),
+            BringupError::new(3, BringupErrorKind::ExpectMismatch)
+        );
+        assert!(ok(
+            "{\"step\": 3, \"op\": \"resolve_ats\", \"sid\": \"cp\", \"expect\": \"ok\"}"
+        ));
+        assert!(ok(
+            "{\"step\": 3, \"op\": \"resolve_ats\", \"sid\": \"cp\", \"expect\": \"0x1000\"}"
+        ));
+        assert_eq!(
+            err("{\"step\": 3, \"op\": \"resolve_ats\", \"sid\": \"cp\", \"expect_pa\": \"0x2000\"}"),
+            BringupError::new(3, BringupErrorKind::ExpectMismatch)
+        );
+        // The unbound sibling SSID is refused; a matching expect admits it,
+        // no expect surfaces the map error with its step.
+        assert!(ok(
+            "{\"step\": 3, \"op\": \"resolve_ats\", \"sid\": \"wrong\", \"addr\": \"iova\", \"expect\": \"StreamAbort\"}"
+        ));
+        assert_eq!(
+            err("{\"step\": 3, \"op\": \"resolve_ats\", \"sid\": \"wrong\"}"),
+            BringupError::new(3, BringupErrorKind::Map(MapError::StreamAbort))
+        );
+    }
+
+    #[test]
+    fn invalidate_success_does_not_satisfy_an_expected_error() {
+        let base = |line: &str| {
+            let mut s = with_step("{\"step\": 3, \"op\": \"resolve_ats\", \"sid\": \"cp\"}\n");
+            s.push_str(line);
+            replay_jsonl(&s)
+        };
+        assert_eq!(
+            base("{\"step\": 4, \"op\": \"invalidate\", \"cmd\": \"All\", \"expect\": \"StreamAbort\"}"),
+            Err(BringupError::new(4, BringupErrorKind::ExpectMismatch))
+        );
+        assert!(base("{\"step\": 4, \"op\": \"invalidate\", \"cmd\": \"All\", \"expect\": \"ok\", \"expect_dropped\": 1}").is_ok());
+        assert_eq!(
+            base("{\"step\": 4, \"op\": \"invalidate\", \"cmd\": \"Tlbi\", \"expect_dropped\": 0}"),
+            Err(BringupError::new(4, BringupErrorKind::ExpectMismatch))
+        );
+        // A TLBI for the sibling SSID leaves the CP line cached.
+        let kept = base("{\"step\": 4, \"op\": \"invalidate\", \"sid\": \"wrong\", \"cmd\": \"Tlbi\", \"expect_dropped\": 0}")
+            .unwrap();
+        assert_eq!(kept.atc_len_for_test(), 1);
+        // CfgSte drops by STE key, so the sibling SSID's command still hits.
+        let gone = base("{\"step\": 4, \"op\": \"invalidate\", \"sid\": \"wrong\", \"cmd\": \"CfgSte\", \"expect_dropped\": 1}")
+            .unwrap();
+        assert_eq!(gone.atc_len_for_test(), 0);
+    }
+
+    #[test]
+    fn parse_inv_maps_every_command_name_and_defaults_to_ats() {
+        let sid = kit_cp_sid();
+        let last = Some(PhysAddr(0x1_0000_0000));
+        let inv = |line: &str| parse_inv(line, sid, last, 9);
+        assert_eq!(inv("{\"cmd\": \"All\"}"), Ok(InvCmd::All));
+        assert_eq!(inv("{\"cmd\": \"TlbiAll\"}"), Ok(InvCmd::All));
+        assert_eq!(
+            inv("{\"cmd\": \"Tlbi\"}"),
+            Ok(InvCmd::Tlbi { sid: Some(sid) })
+        );
+        assert_eq!(inv("{\"cmd\": \"CfgSte\"}"), Ok(InvCmd::CfgSte { sid }));
+        assert_eq!(inv("{\"cmd\": \"CfgCd\"}"), Ok(InvCmd::CfgCd { sid }));
+        assert_eq!(
+            inv("{}"),
+            Ok(InvCmd::Ats {
+                sid,
+                iova: last,
+                len: KIT_LEN
+            })
+        );
+        assert_eq!(
+            inv("{\"cmd\": \"Ats\", \"iova\": \"0x5000\", \"len\": \"0x3000\"}"),
+            Ok(InvCmd::Ats {
+                sid,
+                iova: Some(PhysAddr(0x5000)),
+                len: 0x3000
+            })
+        );
+        // An unparsable IOVA becomes "whole SID", the same as no mapping yet.
+        assert_eq!(
+            parse_inv("{\"cmd\": \"Ats\", \"iova\": \"zz\"}", sid, None, 9),
+            Ok(InvCmd::Ats {
+                sid,
+                iova: None,
+                len: KIT_LEN
+            })
+        );
+        assert_eq!(
+            inv("{\"cmd\": \"tlbi\"}"),
+            Err(BringupError::new(9, BringupErrorKind::UnknownOp))
+        );
+    }
+
+    #[test]
+    fn capture_matches_an_expected_table_full() {
+        let mut script = String::new();
+        for i in 1..=crate::iommu::MAX_STES {
+            script.push_str(&format!(
+                "{{\"step\": {i}, \"op\": \"capture\", \"sid\": \"0x{:x}\", \"expect\": \"Captured\"}}\n",
+                i << 8
+            ));
+        }
+        // Re-capturing a known STE reports its state, not a new slot.
+        script.push_str(
+            "{\"step\": 20, \"op\": \"capture\", \"sid\": \"0x101\", \"expect\": \"Captured\"}\n",
+        );
+        let full = format!("{script}{{\"step\": 21, \"op\": \"capture\", \"sid\": \"0x9900\", \"expect\": \"TableFull\"}}\n");
+        // Before: a refused capture always failed the replay as Map(e), even
+        // when the script named that refusal.
+        let dump = replay_jsonl(&full).expect("expected TableFull is a pass");
+        assert_eq!(dump.stes.iter().flatten().count(), crate::iommu::MAX_STES);
+        assert_eq!(
+            replay_jsonl(&format!(
+                "{script}{{\"step\": 21, \"op\": \"capture\", \"sid\": \"0x9900\"}}"
+            )),
+            Err(BringupError::new(
+                21,
+                BringupErrorKind::Map(MapError::TableFull)
+            ))
+        );
+        assert_eq!(
+            replay_jsonl(&format!("{script}{{\"step\": 21, \"op\": \"capture\", \"sid\": \"0x9900\", \"expect\": \"Overlap\"}}")),
+            Err(BringupError::new(21, BringupErrorKind::ExpectMismatch))
+        );
+    }
+
+    #[test]
+    fn sid_wider_than_32_bits_is_refused_not_truncated() {
+        let line = |sid: &str| format!("{{\"sid\": \"{sid}\"}}");
+        // Before: 0x1_0000_0201 truncated to 0x201, aliasing a real SID.
+        assert_eq!(
+            parse_sid(&line("0x100000201"), 4),
+            Err(BringupError::new(4, BringupErrorKind::MissingField))
+        );
+        assert_eq!(
+            parse_sid(&line("0xffffffff"), 4),
+            Ok(StreamId::from_raw(u32::MAX))
+        );
+        assert_eq!(parse_sid(&line("513"), 4), Ok(StreamId::from_raw(0x201)));
+        assert_eq!(parse_sid(&line("iree"), 4), Ok(kit_iree_sid()));
+        assert_eq!(parse_sid("{}", 4), Ok(kit_cp_sid()));
+        assert_eq!(
+            replay_jsonl("{\"step\": 2, \"op\": \"capture\", \"sid\": \"0x100000201\"}"),
+            Err(BringupError::new(2, BringupErrorKind::MissingField))
+        );
+    }
+
+    #[test]
+    fn a_value_spelled_like_a_key_does_not_shadow_the_key() {
+        let line = "{\"text\": \"op\", \"note\": \"addr\", \"op\": \"walk\", \"addr\": \"0x40\"}";
+        assert_eq!(json_str(line, "op"), Some("walk"));
+        assert_eq!(json_str(line, "addr"), Some("0x40"));
+        assert_eq!(json_str_dyn(line, "note"), Some("addr"));
+        // Only ever the value, never a key with no colon after it.
+        assert_eq!(json_str("{\"x\": \"cmd\"}", "cmd"), None);
+        // Before: the value "op" hid the real op key and the line was BadLine.
+        assert_eq!(
+            replay_jsonl("{\"step\": 2, \"text\": \"op\", \"op\": \"reboot\"}"),
+            Err(BringupError::new(2, BringupErrorKind::UnknownOp))
+        );
+    }
+
+    #[test]
+    fn walk_and_map_expectations_are_checked() {
+        let err = |line: &str| replay_jsonl(&with_step(line)).unwrap_err();
+        let mismatch = |step| BringupError::new(step, BringupErrorKind::ExpectMismatch);
+        // No mapping yet: "iova" (or no addr) has nothing to name.
+        for addr in ["", ", \"addr\": \"iova\"", ", \"addr\": \"mapped\""] {
+            assert_eq!(
+                replay_jsonl(&format!("{{\"step\": 1, \"op\": \"walk\"{addr}}}")).unwrap_err(),
+                BringupError::new(1, BringupErrorKind::MissingField)
+            );
+        }
+        assert_eq!(
+            err("{\"step\": 3, \"op\": \"walk\", \"addr\": \"nothex\"}"),
+            BringupError::new(3, BringupErrorKind::MissingField)
+        );
+        assert_eq!(
+            err("{\"step\": 3, \"op\": \"walk\", \"expect_config\": \"Stage1\"}"),
+            mismatch(3)
+        );
+        assert_eq!(
+            err("{\"step\": 3, \"op\": \"walk\", \"expect\": \"0x2000\"}"),
+            mismatch(3)
+        );
+        assert!(replay_jsonl(&with_step(
+            "{\"step\": 3, \"op\": \"walk\", \"expect\": \"0x1000\", \"expect_config\": \"Nested\", \"expect_ipa_ne_pa\": true}"
+        ))
+        .is_ok());
+        // An unmapped IOVA on the bound SID is refused by name.
+        assert!(replay_jsonl(&with_step(
+            "{\"step\": 3, \"op\": \"walk\", \"addr\": \"0x40\", \"expect\": \"NotMapped\"}"
+        ))
+        .is_ok());
+        // Map: success does not satisfy a named refusal or a too-high floor.
+        assert_eq!(
+            err("{\"step\": 3, \"op\": \"map\", \"guest_pa\": \"0x8000\", \"expect\": \"NoMemoryCap\"}"),
+            mismatch(3)
+        );
+        assert_eq!(
+            err("{\"step\": 3, \"op\": \"map\", \"guest_pa\": \"0x8000\", \"expect_iova_ge\": \"0xffffffffffff0000\"}"),
+            mismatch(3)
+        );
+        assert_eq!(
+            err("{\"step\": 3, \"op\": \"map\", \"with_cap\": false}"),
+            BringupError::new(3, BringupErrorKind::Map(MapError::NoMemoryCap))
+        );
+        // Translate: an exact IOVA must match the pinned one.
+        assert_eq!(
+            err("{\"step\": 3, \"op\": \"translate\", \"guest_pa\": \"0x1000\", \"expect\": \"0x1\"}"),
+            mismatch(3)
+        );
+        // bind without MAP and no expect surfaces the refusal.
+        assert_eq!(
+            replay_jsonl("{\"step\": 1, \"op\": \"bind_stream\", \"with_cap\": false}"),
+            Err(BringupError::new(
+                1,
+                BringupErrorKind::Map(MapError::NoMemoryCap)
+            ))
+        );
+    }
+
+    #[test]
+    fn fresh_dump_json_names_software_tables_and_empty_sections() {
+        let mut s = String::new();
+        write_dump_json(&IommuMap::new().dump(), &mut s).unwrap();
+        assert!(s.starts_with("{\n  \"kind\": \"aether-soft-smmu-dump\",\n  \"version\": 1,\n"));
+        assert!(s.contains("\"software_tables_only\": true"));
+        assert!(s.contains("\"not_hardware_smmu\": true"));
+        assert!(s.contains("\"not_smmuv3_emulator\": true"));
+        assert!(!s.contains("\"slot\""));
+        assert!(!s.contains("\"guest_pa\""));
+        assert!(s.ends_with("  \"atc_hits\": 0,\n  \"atc_misses\": 0\n}\n"));
+        assert_eq!(s.matches('{').count(), s.matches('}').count());
+        assert_eq!(s.matches('[').count(), s.matches(']').count());
+        assert_eq!(format!("{}", hex_u32(0)), "0x0");
+        assert_eq!(format!("{}", hex_u64(u64::MAX)), "0xffffffffffffffff");
     }
 }
