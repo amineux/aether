@@ -88,6 +88,13 @@ are visible.
 14. **resolve_ats** refills the ATC (miss, then insert).
 15. **dump** the software tables (golden JSON).
 
+`expect` is checked on every op, success or refusal: `"ok"`, a hex
+value where the op returns one (translate IOVA, walk / `resolve_ats` PA),
+a `StreamState` name, or a `MapError` name. A step whose op succeeds
+while `expect` names a refusal fails the replay as `ExpectMismatch`; a
+refusal with no `expect` fails it as `Map(error)`. Hex SIDs wider than
+32 bits are refused (`MissingField`), not truncated.
+
 Expected dump (abridged; see the golden file):
 
 ```text
