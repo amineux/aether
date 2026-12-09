@@ -567,6 +567,7 @@ fn clone_user_aspace_with(
     user_hi: u64,
     unmap: &[u64],
     allocate: impl FnMut() -> Option<u64>,
+    record: impl FnOnce(u64, &[u64]) -> bool,
 ) -> Option<u64> {
     crate::aspace_alloc::build_private::<4>(
         allocate,
@@ -601,6 +602,7 @@ fn clone_user_aspace_with(
 
             Some(pml4)
         },
+        record,
     )
 }
 
@@ -1498,6 +1500,7 @@ fn clone_user_aspace_with(
     user_hi: u64,
     unmap: &[u64],
     allocate: impl FnMut() -> Option<u64>,
+    record: impl FnOnce(u64, &[u64]) -> bool,
 ) -> Option<u64> {
     crate::aspace_alloc::build_private::<2>(
         allocate,
@@ -1545,6 +1548,7 @@ fn clone_user_aspace_with(
             write64(new_l2 + vpn2 as u64 * 8, ((l1 >> 12) << 10) | PTE_V);
             Some(new_l2)
         },
+        record,
     )
 }
 
@@ -1894,6 +1898,7 @@ fn clone_user_aspace_with(
     user_hi: u64,
     unmap: &[u64],
     allocate: impl FnMut() -> Option<u64>,
+    record: impl FnOnce(u64, &[u64]) -> bool,
 ) -> Option<u64> {
     crate::aspace_alloc::build_private::<2>(
         allocate,
@@ -1943,6 +1948,7 @@ fn clone_user_aspace_with(
             );
             Some(new_l1)
         },
+        record,
     )
 }
 
@@ -2015,18 +2021,9 @@ pub fn allow_user_2m(va: u64) {
     if e & PTE_VALID == 0 {
         return;
     }
-    write64(
-        l2 + i2 as u64 * 8,
-        (e | PTE_AP_EL0 | PTE_PXN) & !PTE_UXN,
-    );
+    write64(l2 + i2 as u64 * 8, (e | PTE_AP_EL0 | PTE_PXN) & !PTE_UXN);
     unsafe {
-        core::arch::asm!(
-            "dsb sy",
-            "tlbi vmalle1",
-            "dsb sy",
-            "isb",
-            options(nostack)
-        );
+        core::arch::asm!("dsb sy", "tlbi vmalle1", "dsb sy", "isb", options(nostack));
     }
 }
 
@@ -2082,11 +2079,39 @@ pub fn prove_aspace(init_root: u64, _probe: Option<u64>) -> bool {
     ok
 }
 
+// Initial private tables only; no active-root removal or reuse API.
+static INITIAL_TABLES: crate::sync::SpinLock<crate::root_tables::RootTables<8, 4>> =
+    crate::sync::SpinLock::new(crate::root_tables::RootTables::new());
+
+pub fn prove_initial_table_ownership(init: u64, probe: Option<u64>) -> bool {
+    #[cfg(target_arch = "x86_64")]
+    const N: usize = 4;
+    #[cfg(any(target_arch = "riscv64", target_arch = "aarch64"))]
+    const N: usize = 2;
+    let records = INITIAL_TABLES.lock();
+    let tracked = |root| {
+        records
+            .frames(root)
+            .is_some_and(|frames| frames.len() == N && !frames.contains(&kernel_cr3()))
+    };
+    let ok = tracked(init) && probe.is_none_or(tracked) && records.frames(kernel_cr3()).is_none();
+    if ok {
+        write_str("[mm] initial private page-table ownership recorded\r\n");
+    }
+    ok
+}
+
 /// Construct a private root before publication. Every newly allocated table
 /// is reclaimed on allocation/build failure; borrowed kernel/image/trampoline
 /// frames are never owned by the rollback helper. PCID registration is last.
 pub fn clone_user_aspace(user_lo: u64, user_hi: u64, unmap: &[u64]) -> Option<u64> {
-    let root = clone_user_aspace_with(user_lo, user_hi, unmap, alloc_zeroed_page)?;
+    let root = clone_user_aspace_with(
+        user_lo,
+        user_hi,
+        unmap,
+        alloc_zeroed_page,
+        |root, frames| INITIAL_TABLES.lock().record(root, frames),
+    )?;
     #[cfg(target_arch = "x86_64")]
     let _ = register_pcid(root);
     Some(root)
@@ -2117,26 +2142,38 @@ pub fn aspace_rollback_selfcheck() -> bool {
     let mut ok = true;
     for fail in 0..N {
         let mut calls = 0;
-        let result = clone_user_aspace_with(lo, hi, &[], || {
-            let index = calls;
-            calls += 1;
-            if index == fail {
-                None
-            } else {
-                alloc_zeroed_page()
-            }
-        });
+        let result = clone_user_aspace_with(
+            lo,
+            hi,
+            &[],
+            || {
+                let index = calls;
+                calls += 1;
+                if index == fail {
+                    None
+                } else {
+                    alloc_zeroed_page()
+                }
+            },
+            |_, _| true,
+        );
         ok &= result.is_none() && calls == fail + 1 && frame::used() == baseline;
     }
     // Track only the new tables: copied kernel pointers remain borrowed.
     let mut owned = [0u64; N];
     let mut count = 0;
-    let success = clone_user_aspace_with(lo, hi, &[], || {
-        let pa = alloc_zeroed_page()?;
-        owned[count] = pa;
-        count += 1;
-        Some(pa)
-    });
+    let success = clone_user_aspace_with(
+        lo,
+        hi,
+        &[],
+        || {
+            let pa = alloc_zeroed_page()?;
+            owned[count] = pa;
+            count += 1;
+            Some(pa)
+        },
+        |_, _| true,
+    );
     ok &= success == Some(owned[0]) && count == N && frame::used() == baseline + N;
     if success.is_some() {
         for pa in owned[..count].iter().rev() {
@@ -2153,15 +2190,28 @@ pub fn aspace_rollback_selfcheck() -> bool {
         if let Some(index) = (0..512u64).find(|i| read64(kernel_cr3() + i * 8) & valid == 0) {
             let lo = index << 30;
             let mut calls = 0;
-            let refused = clone_user_aspace_with(lo, lo + 0x20_0000, &[], || {
-                calls += 1;
-                alloc_zeroed_page()
-            });
+            let refused = clone_user_aspace_with(
+                lo,
+                lo + 0x20_0000,
+                &[],
+                || {
+                    calls += 1;
+                    alloc_zeroed_page()
+                },
+                |_, _| true,
+            );
             ok &= refused.is_none() && calls == N && frame::used() == baseline;
         } else {
             ok = false;
         }
     }
+    // A metadata-capacity refusal happens after the actual native build, but
+    // before PCID registration or publication; all private frames must return.
+    let mut full = crate::root_tables::RootTables::<0, 4>::new();
+    let refused = clone_user_aspace_with(lo, hi, &[], alloc_zeroed_page, |root, frames| {
+        full.record(root, frames)
+    });
+    ok &= refused.is_none() && frame::used() == baseline;
     crate::arch::irq::restore(ie);
     if ok {
         write_str("[mm] private aspace allocation rollback preserves frame count\r\n");

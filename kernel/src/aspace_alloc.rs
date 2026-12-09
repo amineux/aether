@@ -1,11 +1,13 @@
 //! Stage frames for a private, unpublished page-table tree. Build must only
 //! modify these owned frames, never install/register the new root or mutate
-//! borrowed tables. A successful result transfers ownership to the caller.
+//! borrowed tables. Record ownership atomically before returning a root.
+//! The record callback is metadata-only: it must not publish hardware/root state.
 
 pub fn build_private<const N: usize>(
     mut allocate: impl FnMut() -> Option<u64>,
     mut free: impl FnMut(u64),
     build: impl FnOnce([u64; N]) -> Option<u64>,
+    record: impl FnOnce(u64, &[u64]) -> bool,
 ) -> Option<u64> {
     let mut frames = [0; N];
     let mut count = 0;
@@ -19,7 +21,7 @@ pub fn build_private<const N: usize>(
         frames[count] = frame;
         count += 1;
     }
-    let result = build(frames);
+    let result = build(frames).filter(|root| record(*root, &frames));
     if result.is_none() {
         for frame in frames.iter().rev() {
             free(*frame);

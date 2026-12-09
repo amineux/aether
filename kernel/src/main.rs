@@ -19,6 +19,7 @@ mod image_load;
 mod ipc_delivery;
 mod mm;
 mod page_transaction;
+mod root_tables;
 #[cfg(target_arch = "x86_64")]
 mod smp_smoke;
 mod sync;
@@ -137,6 +138,11 @@ pub extern "C" fn kmain() -> ! {
             if !crate::mm::paging::install_shared_cow(init.cr3, probe_cr3) {
                 write_str("[boot] COW map failed");
                 crate::console::nl();
+                arch::exit_qemu(false);
+                arch::idle();
+            }
+            if !crate::mm::paging::prove_initial_table_ownership(init.cr3, probe_cr3) {
+                write_str("[mm] initial table ownership missing\r\n");
                 arch::exit_qemu(false);
                 arch::idle();
             }
