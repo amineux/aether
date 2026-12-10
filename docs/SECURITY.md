@@ -584,7 +584,8 @@ address-space teardown, or address-space root reuse.
 
 Each boot-root constructor now records its freshly allocated private tables
 before returning the root or registering an x86 PCID. The bounded record holds
-eight roots with up to four initial tables each (x86: four; RISC-V/AArch64: two).
+eight roots with up to 32 private frames each, initially populated with the
+constructor tables (x86: four; RISC-V/AArch64: two).
 It accepts only complete, distinct aligned frame sets containing their root;
 unknown/duplicate roots, cross-root overlap and exhausted metadata refuse
 without changing earlier records. A record refusal after native table building
@@ -592,8 +593,24 @@ returns every new private frame, in reverse order, before publication.
 
 Copied kernel/image/trampoline pointers are borrowed and are never inferred as
 owned tables. The record has no removal or root-reuse API. It is deliberately
-incomplete: later mmap/COW tables/data, image reservations, shared capabilities,
+incomplete: later COW tables/data, image reservations, shared capabilities,
 DMA pins and TLB/PCID lifetime still need ownership and quiescence protocols
 before last-root teardown can be implemented. No active address space is freed.
 Host tests exercise the exact registry/build path; all seven boot gates require
 initial ownership records and native metadata-refusal rollback selfchecks.
+
+
+Anonymous mmap commits append the transaction's exact newly allocated data and
+table frames to that root's record before clearing the undo journal. Unknown
+roots refuse before allocation. Duplicate/unaligned/overlapping frames or a full
+record refuse atomically; the retained journal restores PTEs, invalidates the
+root, then returns frames, with no ownership prefix published. Metadata refusal
+returns Again. The 32-frame per-root bound covers the current 16-page mmap
+window plus initial tables and new anonymous page tables. No frame is reclaimed
+from an active root, and this remains a prerequisite rather than teardown.
+
+Native boot selfchecks inject metadata refusal after real page-table writes and
+check mappings, allocator usage and persistent record length remain unchanged.
+All seven boot gates also require a real successful mmap ownership commit and
+retain the existing COW/IPC/DMA/user-fault probes. Host regressions exercise the
+actual journal and record together for successful transfer and failed commit.

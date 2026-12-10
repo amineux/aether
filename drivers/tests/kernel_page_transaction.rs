@@ -121,7 +121,7 @@ fn commit_transfers_frames_and_mapping_ownership_without_later_undo() {
     assert_eq!(tx.allocate(|| Some(0x1000)), Some(0x1000));
     let leaf = Cell::new(0);
     assert!(tx.write(0x2000, 0x1007, |_| leaf.get(), |_, v| leaf.set(v)));
-    tx.commit();
+    assert!(tx.commit(|_| true));
     tx.rollback(
         |_, _| panic!("committed mapping"),
         || {},

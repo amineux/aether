@@ -550,6 +550,7 @@ qemu-ci: $(LOADER_ELF)
 	   && grep -qF "[init] illegal-instruction clone retired; parent alive" $(BUILD)/qemu-serial.log \
 	   && grep -qF "[init] read/write/execute fault clones retired; parent alive" $(BUILD)/qemu-serial.log \
 	   && grep -qF "[mm] initial private page-table ownership recorded" $(BUILD)/qemu-serial.log \
+	   && grep -qF "[mm] mmap ownership recorded before commit" $(BUILD)/qemu-serial.log \
 	   && grep -qF "[fault] retired user illegal-instruction thread" $(BUILD)/qemu-serial.log \
 	   && grep -qF "[init] clone refuses unmapped windows before allocating tids" $(BUILD)/qemu-serial.log \
 	   && grep -qF "[mm] mmap rollback preserves mappings and frame count" $(BUILD)/qemu-serial.log \
@@ -615,6 +616,7 @@ qemu-pcid-ci: $(LOADER_ELF)
 	   && grep -qF "[init] illegal-instruction clone retired; parent alive" $(BUILD)/qemu-pcid-serial.log \
 	   && grep -qF "[init] read/write/execute fault clones retired; parent alive" $(BUILD)/qemu-pcid-serial.log \
 	   && grep -qF "[mm] initial private page-table ownership recorded" $(BUILD)/qemu-pcid-serial.log \
+	   && grep -qF "[mm] mmap ownership recorded before commit" $(BUILD)/qemu-pcid-serial.log \
 	   && grep -qF "[fault] retired user illegal-instruction thread" $(BUILD)/qemu-pcid-serial.log \
 	   && grep -qF "[init] clone refuses unmapped windows before allocating tids" $(BUILD)/qemu-pcid-serial.log \
 	   && grep -qF "[mm] mmap rollback preserves mappings and frame count" $(BUILD)/qemu-pcid-serial.log \
@@ -693,6 +695,7 @@ qemu-nopcid-ci: $(LOADER_ELF)
 	   && grep -qF "[init] illegal-instruction clone retired; parent alive" $(BUILD)/qemu-nopcid-serial.log \
 	   && grep -qF "[init] read/write/execute fault clones retired; parent alive" $(BUILD)/qemu-nopcid-serial.log \
 	   && grep -qF "[mm] initial private page-table ownership recorded" $(BUILD)/qemu-nopcid-serial.log \
+	   && grep -qF "[mm] mmap ownership recorded before commit" $(BUILD)/qemu-nopcid-serial.log \
 	   && grep -qF "[fault] retired user illegal-instruction thread" $(BUILD)/qemu-nopcid-serial.log \
 	   && grep -qF "[init] clone refuses unmapped windows before allocating tids" $(BUILD)/qemu-nopcid-serial.log \
 	   && grep -qF "[mm] mmap rollback preserves mappings and frame count" $(BUILD)/qemu-nopcid-serial.log \
@@ -804,6 +807,7 @@ qemu-smp-ci: $(LOADER_ELF)
 	   && grep -qF "[init] illegal-instruction clone retired; parent alive" $(BUILD)/smp-serial.log \
 	   && grep -qF "[init] read/write/execute fault clones retired; parent alive" $(BUILD)/smp-serial.log \
 	   && grep -qF "[mm] initial private page-table ownership recorded" $(BUILD)/smp-serial.log \
+	   && grep -qF "[mm] mmap ownership recorded before commit" $(BUILD)/smp-serial.log \
 	   && grep -qF "[fault] retired user illegal-instruction thread" $(BUILD)/smp-serial.log \
 	   && grep -qF "[init] clone refuses unmapped windows before allocating tids" $(BUILD)/smp-serial.log \
 	   && grep -qF "[mm] mmap rollback preserves mappings and frame count" $(BUILD)/smp-serial.log \
@@ -878,6 +882,7 @@ qemu-blk-ci: $(LOADER_ELF) $(BOOTFS_IMG)
 	   && grep -qF "[init] illegal-instruction clone retired; parent alive" $(BUILD)/qemu-blk-serial.log \
 	   && grep -qF "[init] read/write/execute fault clones retired; parent alive" $(BUILD)/qemu-blk-serial.log \
 	   && grep -qF "[mm] initial private page-table ownership recorded" $(BUILD)/qemu-blk-serial.log \
+	   && grep -qF "[mm] mmap ownership recorded before commit" $(BUILD)/qemu-blk-serial.log \
 	   && grep -qF "[fault] retired user illegal-instruction thread" $(BUILD)/qemu-blk-serial.log \
 	   && grep -qF "[init] clone refuses unmapped windows before allocating tids" $(BUILD)/qemu-blk-serial.log \
 	   && grep -qF "[mm] mmap rollback preserves mappings and frame count" $(BUILD)/qemu-blk-serial.log \
@@ -1001,6 +1006,7 @@ qemu-riscv-ci: $(RV_ELF)
 	   && grep -qF "[init] illegal-instruction clone retired; parent alive" $(BUILD)/riscv-serial.log \
 	   && grep -qF "[init] read/write/execute fault clones retired; parent alive" $(BUILD)/riscv-serial.log \
 	   && grep -qF "[mm] initial private page-table ownership recorded" $(BUILD)/riscv-serial.log \
+	   && grep -qF "[mm] mmap ownership recorded before commit" $(BUILD)/riscv-serial.log \
 	   && grep -qF "[fault] retired user illegal-instruction thread" $(BUILD)/riscv-serial.log \
 	   && grep -qF "[init] clone refuses unmapped windows before allocating tids" $(BUILD)/riscv-serial.log \
 	   && grep -qF "[mm] mmap rollback preserves mappings and frame count" $(BUILD)/riscv-serial.log \
@@ -1102,6 +1108,7 @@ qemu-aarch64-ci: $(AA_ELF)
 	   && grep -qF "[init] illegal-instruction clone retired; parent alive" $(BUILD)/aarch64-serial.log \
 	   && grep -qF "[init] read/write/execute fault clones retired; parent alive" $(BUILD)/aarch64-serial.log \
 	   && grep -qF "[mm] initial private page-table ownership recorded" $(BUILD)/aarch64-serial.log \
+	   && grep -qF "[mm] mmap ownership recorded before commit" $(BUILD)/aarch64-serial.log \
 	   && grep -qF "[fault] retired user illegal-instruction thread" $(BUILD)/aarch64-serial.log \
 	   && grep -qF "[init] clone refuses unmapped windows before allocating tids" $(BUILD)/aarch64-serial.log \
 	   && grep -qF "[mm] mmap rollback preserves mappings and frame count" $(BUILD)/aarch64-serial.log \
