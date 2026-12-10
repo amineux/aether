@@ -182,7 +182,7 @@ claim, not freeze-v2.
 | --- | --- | --- |
 | 0 | `I32` | integer matmul (unchanged) |
 | 1 | `F16` | software IEEE-754 `binary16` via F32 helpers |
-| 2 | `F32` | software IEEE-754 `binary32` add/mul (FTZ) |
+| 2 | `F32` | software IEEE-754 `binary32` add/mul (subnormal inputs read as zero) |
 
 This is **not** a silicon tensor ISA and not a hard-float HAL. Unknown
 dtype values are `UnsupportedDType`. `UserAccelJob` has no dtype field
@@ -403,11 +403,13 @@ cover refuse (foreign bank / foreign tenant) and transfer-then-admit.
 - shapes up to 64×64 (prototype bound)
 - I32 overflow → `AccelError::Overflow`
 - F16 / F32 use integer-only software IEEE (`core/src/softfloat.rs`);
-  subnormals flush to zero. Not libm, not a vendor FLOP claim.
+  subnormal inputs read as zero (DAZ); F32 results below the normal range
+  round to subnormals as host IEEE does, F16 results flush to zero. Not
+  libm, not a vendor FLOP claim.
 - `Wave` adds an optional bias vector (same dtype as the job)
 - `Add` / `Relu` / `Mul` / `Max` are elementwise on the same dtype (I32
   overflow → `Overflow` for Add/Mul; Max is compare-only; F16/F32 relu
-  flushes a negative sign bit to +0; Mul/Max use software IEEE / FTZ —
+  flushes a negative sign bit to +0; Mul/Max use software IEEE (DAZ inputs) —
   not a vendor FLOP)
 - A DMA view without `load_u16` refuses F16 (`UnsupportedDType`)
 

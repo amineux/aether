@@ -3,7 +3,10 @@
 //! Integer-only `binary32` add/mul/max and `binary16` ↔ `binary32` conversion.
 //! This is a **reference model** for F16/F32 jobs, not a tensor ISA, not
 //! libm, and not a hard-float HAL. Round-to-nearest-even. Canonical qNaN.
-//! Subnormals flush to signed zero (FTZ).
+//! Subnormal *inputs* are treated as signed zero (DAZ). `add_f32`/`mul_f32`
+//! results below the normal range round to the nearest binary32 subnormal
+//! (gradual underflow, bit-identical to host IEEE on DAZ inputs);
+//! `f32_to_f16` flushes F16-subnormal results to signed zero (FTZ).
 
 /// Canonical quiet NaN (positive).
 pub const F32_QNAN: u32 = 0x7fc0_0000;
@@ -53,8 +56,8 @@ fn is_zero32(x: u32) -> bool {
     (x & !F32_SIGN) == 0
 }
 
-/// Flush subnormals to signed zero. SoftNPU is FTZ; not a claim of
-/// bit-exact IEEE including subnormals.
+/// Treat a subnormal operand as signed zero (DAZ). Not a claim of bit-exact
+/// IEEE for subnormal inputs.
 fn flush32(x: u32) -> u32 {
     if f32_exp(x) == 0 {
         f32_sign(x)
@@ -119,19 +122,29 @@ fn pack_round(sign: u32, exp: i32, sig: u64, extra: u64) -> u32 {
     }
 
     if exp <= -F32_BIAS {
-        // Subnormal or underflow. Shift so the hidden bit falls off.
+        // Result below the normal range: round to the nearest binary32
+        // subnormal (gradual underflow, as host IEEE does).
         let shift = (1 - F32_BIAS - exp) as u32;
-        if shift >= 32 {
+        // `sig < 2^24` here, so for shift >= 25 the value is below half
+        // the smallest subnormal and rounds to signed zero.
+        if shift >= 25 {
             return sign;
         }
-        extra |= sig & ((1u64 << shift) - 1);
-        // Keep a guard in extra's high bit after the shift.
-        let guard = (sig >> (shift.saturating_sub(1))) & 1;
+        // `rem` are the significand bits shifted out; the guard is its top
+        // bit. `extra` (bits below `sig`) only ever acts as sticky. The
+        // guard used to be counted as sticky too, so exact ties rounded up
+        // instead of to even.
+        let rem = sig & ((1u64 << shift) - 1);
+        let half = 1u64 << (shift - 1);
         sig >>= shift;
-        let lsb = sig & 1;
-        let sticky = extra != 0;
-        if guard == 1 && (sticky || lsb == 1) {
+        if rem > half || (rem == half && (extra != 0 || sig & 1 == 1)) {
             sig += 1;
+        }
+        // Rounding the largest subnormal up carries into the smallest
+        // normal. Packing that carry with exponent 0 used to mask it off
+        // and return zero instead of 2^-126.
+        if sig >= F32_HIDDEN as u64 {
+            return pack_f32(sign, 1, 0);
         }
         return pack_f32(sign, 0, sig as u32);
     }
@@ -714,5 +727,75 @@ mod tests {
         assert_eq!(f32_to_f16(bits(1.0 + 3.0 * pow2(-11))), 0x3c02);
         // Mantissa carry into the exponent: 2 - 2^-12 rounds up to 2.0.
         assert_eq!(f32_to_f16(bits(2.0 - pow2(-12))), 0x4000);
+    }
+
+    #[test]
+    fn mul_underflow_ties_to_even_and_carries_into_min_normal() {
+        let min_normal = bits(pow2(-126));
+        // (1 - 2^-24) * 2^-126 = 2^-126 - 2^-150: a tie between the largest
+        // subnormal (odd) and 2^-126 (even). RNE carries into the smallest
+        // normal; this used to come back as +0.
+        let a = bits(1.0 - pow2(-24));
+        assert_eq!(mul_f32(a, min_normal), 0x0080_0000);
+        assert_eq!(mul_f32(a | F32_SIGN, min_normal), F32_SIGN | 0x0080_0000);
+        // (1 - 3*2^-24) * 2^-126 is a tie between 0x7ffffe (even) and
+        // 0x7fffff (odd); it used to round up to the odd neighbour.
+        let b = bits(1.0 - 3.0 * pow2(-24));
+        assert_eq!(mul_f32(b, min_normal), 0x007f_fffe);
+        // Exact subnormal products are kept, not flushed.
+        assert_eq!(mul_f32(bits(1.0 - pow2(-23)), min_normal), 0x007f_ffff);
+        assert_eq!(mul_f32(bits(pow2(-70)), bits(pow2(-70))), 0x0000_0200);
+        // Half the smallest subnormal ties to even (zero); just above rounds up.
+        assert_eq!(mul_f32(bits(pow2(-75)), bits(pow2(-75))), 0);
+        assert_eq!(mul_f32(bits(pow2(-75)), bits(pow2(-75) * 1.5)), 1);
+    }
+
+    #[test]
+    fn add_has_gradual_underflow_so_x_minus_y_is_zero_only_when_equal() {
+        let min_normal = bits(pow2(-126));
+        // (2^-126 + 2^-149) - 2^-126 = 2^-149, the smallest subnormal.
+        assert_eq!(add_f32(min_normal + 1, min_normal | F32_SIGN), 1);
+        assert_eq!(
+            add_f32(min_normal, (min_normal + 1) | F32_SIGN),
+            F32_SIGN | 1
+        );
+        // 2^-125 - 1.5 * 2^-126 = 2^-127, exactly representable as a subnormal.
+        assert_eq!(
+            add_f32(bits(pow2(-125)), bits(1.5 * pow2(-126)) | F32_SIGN),
+            0x0040_0000
+        );
+        // Subnormal *inputs* still read as zero (DAZ).
+        assert_eq!(add_f32(1, min_normal), min_normal);
+    }
+
+    #[test]
+    fn add_and_mul_match_host_ieee_bit_for_bit_near_the_underflow_boundary() {
+        // Deterministic xorshift; normal operands only, so DAZ never applies
+        // and the host's IEEE result (subnormals included) is the reference.
+        let mut s: u64 = 0x9e37_79b9_7f4a_7c15;
+        let mut next = || {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            s
+        };
+        let normal = |sign: u64, exp: i32, frac: u64| -> u32 {
+            ((sign as u32 & 1) << 31) | ((exp as u32) << 23) | (frac as u32 & F32_FRAC_MASK)
+        };
+        for _ in 0..100_000 {
+            let r = next();
+            // Product exponents land roughly in [2^-152, 2^-120].
+            let ea = 1 + (r % 126) as i32;
+            let eb = (101 - ea + ((r >> 8) % 34) as i32).clamp(1, 254);
+            let a = normal(r >> 16, ea, r >> 20);
+            let b = normal(r >> 17, eb, r >> 43);
+            let host = (f32::from_bits(a) * f32::from_bits(b)).to_bits();
+            assert_eq!(mul_f32(a, b), host, "mul {a:#010x} * {b:#010x}");
+            // Sums and differences of operands near 2^-126.
+            let x = normal(r >> 18, 1 + (r >> 50) as i32 % 3, r >> 21);
+            let y = normal(r >> 19, 1 + (r >> 53) as i32 % 3, r >> 30);
+            let host = (f32::from_bits(x) + f32::from_bits(y)).to_bits();
+            assert_eq!(add_f32(x, y), host, "add {x:#010x} + {y:#010x}");
+        }
     }
 }
