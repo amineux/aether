@@ -1,6 +1,6 @@
-//! Initial private table-frame ownership, recorded before root publication.
+//! Private frame ownership: initial tables and committed anonymous mappings.
 //! This is not a complete aspace ledger: image reservations, borrowed tables,
-//! later mmap/COW tables and data, capabilities and DMA have separate lifetimes.
+//! later COW tables/data, capabilities and DMA have separate lifetimes.
 //! No removal/root-reuse API exists until those lifetimes are accounted for.
 
 #[derive(Clone, Copy)]
@@ -53,6 +53,36 @@ impl<const R: usize, const F: usize> RootTables<R, F> {
         entry.frames[..frames.len()].copy_from_slice(frames);
         entry.len = frames.len();
         entry.root = root;
+        true
+    }
+
+    /// Append a whole anonymous transaction before its undo journal is dropped.
+    /// Callers serialize page-table updates and prove these frames are newly
+    /// owned. Refusal preserves every record and leaves rollback to the caller.
+    pub fn append(&mut self, root: u64, frames: &[u64]) -> bool {
+        let Some(index) = self
+            .entries
+            .iter()
+            .position(|e| e.root != 0 && e.root == root)
+        else {
+            return false;
+        };
+        let len = self.entries[index].len;
+        if frames.len() > F - len {
+            return false;
+        }
+        for (i, &pa) in frames.iter().enumerate() {
+            if pa == 0
+                || pa & 0xFFF != 0
+                || frames[..i].contains(&pa)
+                || self.entries.iter().any(|e| e.frames[..e.len].contains(&pa))
+            {
+                return false;
+            }
+        }
+        let entry = &mut self.entries[index];
+        entry.frames[len..len + frames.len()].copy_from_slice(frames);
+        entry.len += frames.len();
         true
     }
 

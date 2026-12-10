@@ -2079,8 +2079,8 @@ pub fn prove_aspace(init_root: u64, _probe: Option<u64>) -> bool {
     ok
 }
 
-// Initial private tables only; no active-root removal or reuse API.
-static INITIAL_TABLES: crate::sync::SpinLock<crate::root_tables::RootTables<8, 4>> =
+// Initial tables plus committed mmap frames; no active-root removal/reuse API.
+static PRIVATE_FRAMES: crate::sync::SpinLock<crate::root_tables::RootTables<8, 32>> =
     crate::sync::SpinLock::new(crate::root_tables::RootTables::new());
 
 pub fn prove_initial_table_ownership(init: u64, probe: Option<u64>) -> bool {
@@ -2088,7 +2088,7 @@ pub fn prove_initial_table_ownership(init: u64, probe: Option<u64>) -> bool {
     const N: usize = 4;
     #[cfg(any(target_arch = "riscv64", target_arch = "aarch64"))]
     const N: usize = 2;
-    let records = INITIAL_TABLES.lock();
+    let records = PRIVATE_FRAMES.lock();
     let tracked = |root| {
         records
             .frames(root)
@@ -2110,7 +2110,7 @@ pub fn clone_user_aspace(user_lo: u64, user_hi: u64, unmap: &[u64]) -> Option<u6
         user_hi,
         unmap,
         alloc_zeroed_page,
-        |root, frames| INITIAL_TABLES.lock().record(root, frames),
+        |root, frames| PRIVATE_FRAMES.lock().record(root, frames),
     )?;
     #[cfg(target_arch = "x86_64")]
     let _ = register_pcid(root);
@@ -2250,11 +2250,12 @@ fn rollback_anon(tx: &mut PageTransaction, root: u64) {
 
 /// IRQ-masked transaction; injected data allocation also exercises real
 /// frame exhaustion without exhausting the boot allocator in the selfcheck.
-fn map_anon_transaction(
+fn map_anon_transaction_with_record(
     root: u64,
     va: u64,
     len: u64,
     mut allocate_data: impl FnMut() -> Option<u64>,
+    record: impl FnOnce(&[u64]) -> bool,
 ) -> Result<u64, SysError> {
     use crate::page_transaction::MAX_PAGES;
     if va & 0xFFF != 0
@@ -2266,6 +2267,10 @@ fn map_anon_transaction(
         return Err(SysError::Inval);
     }
     let ie = crate::arch::irq::save_disable();
+    if PRIVATE_FRAMES.lock().frames(root).is_none() {
+        crate::arch::irq::restore(ie);
+        return Err(SysError::Fault);
+    }
     let mut tx = PageTransaction::new();
     let result = (|| {
         let mut off = 0;
@@ -2284,13 +2289,32 @@ fn map_anon_transaction(
         }
         Ok(va)
     })();
-    if result.is_ok() {
-        tx.commit();
-    } else {
+    let result = match result {
+        Ok(va) => {
+            if tx.commit(record) {
+                Ok(va)
+            } else {
+                Err(SysError::Again)
+            }
+        }
+        Err(error) => Err(error),
+    };
+    if result.is_err() {
         rollback_anon(&mut tx, root);
     }
     crate::arch::irq::restore(ie);
     result
+}
+
+fn map_anon_transaction(
+    root: u64,
+    va: u64,
+    len: u64,
+    allocate_data: impl FnMut() -> Option<u64>,
+) -> Result<u64, SysError> {
+    map_anon_transaction_with_record(root, va, len, allocate_data, |frames| {
+        PRIVATE_FRAMES.lock().append(root, frames)
+    })
 }
 
 /// Allocate anonymous USER+RW pages, restoring all edited PTEs and releasing
@@ -2298,6 +2322,7 @@ fn map_anon_transaction(
 pub fn map_anon_pages(root: u64, va: u64, len: u64) -> Result<u64, SysError> {
     let result = map_anon_transaction(root, va, len, alloc_zeroed_page);
     if result.is_ok() {
+        write_str("[mm] mmap ownership recorded before commit\r\n");
         write_str("[mm] mmap grow va=");
         write_hex(va);
         write_str(" pages=");
@@ -2319,7 +2344,18 @@ pub fn mmap_rollback_selfcheck(root: u64) -> bool {
     let va = aether_core::sysnr::USER_AA_MMAP_BASE;
     let snapshot = |addr| anon_walk(root, addr).map(|w| (w.phys.0, w.user, w.writable, w.huge_2m));
     let ie = crate::arch::irq::save_disable();
-    let original = (snapshot(va), snapshot(va + 0x1000), frame::used());
+    let owned_count = || {
+        PRIVATE_FRAMES
+            .lock()
+            .frames(root)
+            .map(|frames| frames.len())
+    };
+    let original = (
+        snapshot(va),
+        snapshot(va + 0x1000),
+        frame::used(),
+        owned_count(),
+    );
     let mut allocated = 0;
     let exhausted = map_anon_transaction(root, va, 0x2000, || {
         allocated += 1;
@@ -2330,14 +2366,44 @@ pub fn mmap_rollback_selfcheck(root: u64) -> bool {
         }
     });
     let mut ok = matches!(exhausted, Err(SysError::Again))
-        && (snapshot(va), snapshot(va + 0x1000), frame::used()) == original;
+        && (
+            snapshot(va),
+            snapshot(va + 0x1000),
+            frame::used(),
+            owned_count(),
+        ) == original;
+    // Exercise a late metadata refusal after all real PTE/data allocations
+    // succeeded. No ownership prefix may persist and all edits must roll back.
+    let mut record_attempted = false;
+    let refused = map_anon_transaction_with_record(root, va, 0x2000, alloc_zeroed_page, |frames| {
+        record_attempted = frames.len() >= 2;
+        false
+    });
+    ok &= record_attempted
+        && matches!(refused, Err(SysError::Again))
+        && (
+            snapshot(va),
+            snapshot(va + 0x1000),
+            frame::used(),
+            owned_count(),
+        ) == original;
     let mut fixture = PageTransaction::new();
     if let Some(pa) = fixture.allocate(alloc_zeroed_page) {
         if map_anon_4k(root, va + 0x1000, pa, &mut fixture) {
-            let before = (snapshot(va), snapshot(va + 0x1000), frame::used());
+            let before = (
+                snapshot(va),
+                snapshot(va + 0x1000),
+                frame::used(),
+                owned_count(),
+            );
             let collision = map_anon_transaction(root, va, 0x2000, alloc_zeroed_page);
             ok &= matches!(collision, Err(SysError::Fault))
-                && (snapshot(va), snapshot(va + 0x1000), frame::used()) == before;
+                && (
+                    snapshot(va),
+                    snapshot(va + 0x1000),
+                    frame::used(),
+                    owned_count(),
+                ) == before;
         } else {
             ok = false;
         }
@@ -2345,7 +2411,12 @@ pub fn mmap_rollback_selfcheck(root: u64) -> bool {
         ok = false;
     }
     rollback_anon(&mut fixture, root);
-    ok &= (snapshot(va), snapshot(va + 0x1000), frame::used()) == original;
+    ok &= (
+        snapshot(va),
+        snapshot(va + 0x1000),
+        frame::used(),
+        owned_count(),
+    ) == original;
     crate::arch::irq::restore(ie);
     if ok {
         write_str("[mm] mmap rollback preserves mappings and frame count\r\n");

@@ -113,3 +113,106 @@ fn root_is_returned_only_after_the_complete_private_set_is_recorded() {
         assert_eq!(records.frames(root), Some(expected.as_slice()));
     }
 }
+
+#[path = "../../kernel/src/page_transaction.rs"]
+mod page_transaction;
+
+#[test]
+fn appended_batches_are_atomic_root_scoped_and_cannot_duplicate_any_owned_frame() {
+    let mut records = RootTables::<2, 5>::new();
+    assert!(records.record(0x1000, &[0x1000, 0x2000]));
+    assert!(records.record(0x8000, &[0x8000, 0x9000]));
+    for frames in [
+        vec![0x3000, 0],
+        vec![0x3000, 0x4001],
+        vec![0x3000, 0x3000],
+        vec![0x3000, 0x2000],
+        vec![0x3000, 0x9000],
+        vec![0x3000, 0x4000, 0x5000, 0x6000],
+    ] {
+        assert!(!records.append(0x1000, &frames));
+        assert_eq!(records.frames(0x1000), Some(&[0x1000, 0x2000][..]));
+        assert_eq!(records.frames(0x8000), Some(&[0x8000, 0x9000][..]));
+    }
+    for root in [0, 0x1001, 0xA000, (1u64 << 32) | 0x1000] {
+        assert!(!records.append(root, &[0x3000]));
+    }
+    assert!(records.append(0x1000, &[0x3000, 0x4000, 0x5000]));
+    assert!(!records.append(0x1000, &[0x6000])); // Exactly full.
+    assert_eq!(
+        records.frames(0x1000),
+        Some(&[0x1000, 0x2000, 0x3000, 0x4000, 0x5000][..])
+    );
+    assert!(records.append(0x8000, &[0x6000])); // Peer capacity survives refusal.
+    assert!(records.append(0x1000, &[]));
+}
+
+#[test]
+fn refused_commit_preserves_the_journal_until_restore_invalidate_and_free() {
+    let mut records = RootTables::<1, 2>::new();
+    assert!(records.record(0x1000, &[0x1000, 0x2000]));
+    let mut tx = page_transaction::PageTransaction::new();
+    tx.allocate(|| Some(0x3000)).unwrap(); // Anonymous data.
+    tx.allocate(|| Some(0x4000)).unwrap(); // Its new page table.
+    let leaf = std::cell::Cell::new(0);
+    assert!(tx.write(0x2000, 0x4007, |_| leaf.get(), |_, v| leaf.set(v)));
+    assert!(!tx.commit(|frames| records.append(0x1000, frames)));
+    assert_eq!(leaf.get(), 0x4007); // A refusal did not discard the undo entry.
+    let events = RefCell::new(Vec::new());
+    tx.rollback(
+        |slot, old| {
+            leaf.set(old);
+            events.borrow_mut().push(("restore", slot));
+        },
+        || {
+            assert_eq!(leaf.get(), 0);
+            events.borrow_mut().push(("invalidate", 0));
+        },
+        |pa| events.borrow_mut().push(("free", pa)),
+    );
+    assert_eq!(
+        *events.borrow(),
+        [
+            ("restore", 0x2000),
+            ("invalidate", 0),
+            ("free", 0x4000),
+            ("free", 0x3000)
+        ]
+    );
+    assert_eq!(records.frames(0x1000), Some(&[0x1000, 0x2000][..]));
+    tx.rollback(
+        |_, _| panic!("stale undo"),
+        || {},
+        |_| panic!("double free"),
+    );
+}
+
+#[test]
+fn committed_data_and_table_frames_remain_owned_after_journal_reset() {
+    let mut records = RootTables::<1, 4>::new();
+    assert!(records.record(0x1000, &[0x1000, 0x2000]));
+    let mut tx = page_transaction::PageTransaction::new();
+    tx.allocate(|| Some(0x3000)).unwrap();
+    tx.allocate(|| Some(0x4000)).unwrap();
+    assert!(tx.write(0x2000, 0x4007, |_| 0, |_, _| {}));
+    assert!(tx.commit(|frames| records.append(0x1000, frames)));
+    assert_eq!(
+        records.frames(0x1000),
+        Some(&[0x1000, 0x2000, 0x3000, 0x4000][..])
+    );
+    tx.rollback(
+        |_, _| panic!("committed PTE undone"),
+        || {},
+        |_| panic!("live frame freed"),
+    );
+    // Refused transaction capacity cannot overwrite the already committed set.
+    tx.allocate(|| Some(0x5000)).unwrap();
+    assert!(!tx.commit(|frames| records.append(0x1000, frames)));
+    let mut freed = Vec::new();
+    tx.rollback(|_, _| {}, || {}, |pa| freed.push(pa));
+    assert_eq!(freed, [0x5000]);
+    assert_eq!(
+        records.frames(0x1000),
+        Some(&[0x1000, 0x2000, 0x3000, 0x4000][..])
+    );
+}
