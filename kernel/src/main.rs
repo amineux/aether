@@ -134,17 +134,16 @@ pub extern "C" fn kmain() -> ! {
     }) {
         Ok((init, probe)) => {
             let probe_cr3 = probe.as_ref().map(|p| p.cr3);
-            #[cfg(target_arch = "x86_64")]
-            if !crate::mm::paging::install_shared_cow(init.cr3, probe_cr3) {
-                write_str("[boot] COW map failed");
-                crate::console::nl();
-                arch::exit_qemu(false);
-                arch::idle();
-            }
             if !crate::mm::paging::prove_initial_table_ownership(init.cr3, probe_cr3) {
                 write_str("[mm] initial table ownership missing\r\n");
-                arch::exit_qemu(false);
-                arch::idle();
+                arch::exit_qemu(false); arch::idle();
+            }
+            #[cfg(target_arch = "x86_64")]
+            if !crate::mm::paging::cow_setup_rollback_selfcheck(init.cr3, probe_cr3)
+                || !crate::mm::paging::install_shared_cow(init.cr3, probe_cr3)
+                || !crate::mm::paging::cow_copy_rollback_selfcheck(init.cr3) {
+                write_str("[boot] COW ownership transaction failed\r\n");
+                arch::exit_qemu(false); arch::idle();
             }
             crate::mm::paging::prove_aspace(init.cr3, probe_cr3);
             if !crate::mm::paging::mmap_rollback_selfcheck(init.cr3) {

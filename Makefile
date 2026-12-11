@@ -494,6 +494,9 @@ qemu-ci: $(LOADER_ELF)
 	   && grep -q "\\[mm\\] kpti ok" $(BUILD)/qemu-serial.log \
 	   && grep -q "\\[mm\\] pcid" $(BUILD)/qemu-serial.log \
 	   && grep -q "\\[mm\\] cow ok" $(BUILD)/qemu-serial.log \
+	   && grep -qF "[mm] cow private page-table ownership recorded" $(BUILD)/qemu-serial.log \
+	   && grep -qF "[mm] cow private frame ownership recorded" $(BUILD)/qemu-serial.log \
+	   && grep -qF "[mm] cow ownership refusal preserves mappings and frame count" $(BUILD)/qemu-serial.log \
 	   && grep -q "\\[init\\] cow write ok" $(BUILD)/qemu-serial.log \
 	   && grep -q "\\[probe\\] cow still template" $(BUILD)/qemu-serial.log \
 	   && grep -q "\\[cdt\\] revoke descendants ok" $(BUILD)/qemu-serial.log \
@@ -598,6 +601,9 @@ qemu-pcid-ci: $(LOADER_ELF)
 	if { [ $$ec -eq 0 ] || [ $$ec -eq 1 ]; } \
 	   && grep -q "\\[mm\\] kpti ok" $(BUILD)/qemu-pcid-serial.log \
 	   && grep -q "\\[mm\\] cow ok" $(BUILD)/qemu-pcid-serial.log \
+	   && grep -qF "[mm] cow private page-table ownership recorded" $(BUILD)/qemu-pcid-serial.log \
+	   && grep -qF "[mm] cow private frame ownership recorded" $(BUILD)/qemu-pcid-serial.log \
+	   && grep -qF "[mm] cow ownership refusal preserves mappings and frame count" $(BUILD)/qemu-pcid-serial.log \
 	   && grep -q "\\[init\\] clone ok (shared aspace)" $(BUILD)/qemu-pcid-serial.log \
 	   && grep -q "\\[init\\] wide syscall arguments refused" $(BUILD)/qemu-pcid-serial.log \
 	   && grep -q "\\[init\\] mmap grow ok" $(BUILD)/qemu-pcid-serial.log \
@@ -677,6 +683,9 @@ qemu-nopcid-ci: $(LOADER_ELF)
 	   && grep -q "\\[mm\\] kpti ok" $(BUILD)/qemu-nopcid-serial.log \
 	   && grep -q "\\[mm\\] pcid fallback" $(BUILD)/qemu-nopcid-serial.log \
 	   && grep -q "\\[mm\\] cow ok" $(BUILD)/qemu-nopcid-serial.log \
+	   && grep -qF "[mm] cow private page-table ownership recorded" $(BUILD)/qemu-nopcid-serial.log \
+	   && grep -qF "[mm] cow private frame ownership recorded" $(BUILD)/qemu-nopcid-serial.log \
+	   && grep -qF "[mm] cow ownership refusal preserves mappings and frame count" $(BUILD)/qemu-nopcid-serial.log \
 	   && grep -q "\\[init\\] clone ok (shared aspace)" $(BUILD)/qemu-nopcid-serial.log \
 	   && grep -q "\\[init\\] wide syscall arguments refused" $(BUILD)/qemu-nopcid-serial.log \
 	   && grep -q "\\[init\\] mmap grow ok" $(BUILD)/qemu-nopcid-serial.log \
@@ -767,6 +776,9 @@ qemu-smp-ci: $(LOADER_ELF)
 	   && grep -q "\\[mm\\] kpti ok" $(BUILD)/smp-serial.log \
 	   && grep -q "\\[mm\\] pcid" $(BUILD)/smp-serial.log \
 	   && grep -q "\\[mm\\] cow ok" $(BUILD)/smp-serial.log \
+	   && grep -qF "[mm] cow private page-table ownership recorded" $(BUILD)/smp-serial.log \
+	   && grep -qF "[mm] cow private frame ownership recorded" $(BUILD)/smp-serial.log \
+	   && grep -qF "[mm] cow ownership refusal preserves mappings and frame count" $(BUILD)/smp-serial.log \
 	   && grep -q "\\[cdt\\] revoke descendants ok" $(BUILD)/smp-serial.log \
 	   && grep -q "\\[blast\\] two-tenant blast radius sealed" $(BUILD)/smp-serial.log \
 	   && grep -q "\\[sid\\] two-SID Host1x-shaped submit sealed" $(BUILD)/smp-serial.log \
@@ -864,6 +876,9 @@ qemu-blk-ci: $(LOADER_ELF) $(BOOTFS_IMG)
 	   && grep -q "\\[ramfs\\] open /init ok" $(BUILD)/qemu-blk-serial.log \
 	   && grep -q "\\[mm\\] kpti ok" $(BUILD)/qemu-blk-serial.log \
 	   && grep -q "\\[mm\\] cow ok" $(BUILD)/qemu-blk-serial.log \
+	   && grep -qF "[mm] cow private page-table ownership recorded" $(BUILD)/qemu-blk-serial.log \
+	   && grep -qF "[mm] cow private frame ownership recorded" $(BUILD)/qemu-blk-serial.log \
+	   && grep -qF "[mm] cow ownership refusal preserves mappings and frame count" $(BUILD)/qemu-blk-serial.log \
 	   && grep -q "\\[init\\] clone ok (shared aspace)" $(BUILD)/qemu-blk-serial.log \
 	   && grep -q "\\[init\\] wide syscall arguments refused" $(BUILD)/qemu-blk-serial.log \
 	   && grep -q "\\[init\\] mmap grow ok" $(BUILD)/qemu-blk-serial.log \

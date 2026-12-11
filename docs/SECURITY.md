@@ -593,7 +593,7 @@ returns every new private frame, in reverse order, before publication.
 
 Copied kernel/image/trampoline pointers are borrowed and are never inferred as
 owned tables. The record has no removal or root-reuse API. It is deliberately
-incomplete: later COW tables/data, image reservations, shared capabilities,
+incomplete: image reservations, shared-template lifetime, shared capabilities,
 DMA pins and TLB/PCID lifetime still need ownership and quiescence protocols
 before last-root teardown can be implemented. No active address space is freed.
 Host tests exercise the exact registry/build path; all seven boot gates require
@@ -614,3 +614,27 @@ check mappings, allocator usage and persistent record length remain unchanged.
 All seven boot gates also require a real successful mmap ownership commit and
 retain the existing COW/IPC/DMA/user-fault probes. Host regressions exercise the
 actual journal and record together for successful transfer and failed commit.
+
+### Transactional x86 COW ownership
+
+Boot COW setup journals both root mappings together. New private page tables are
+recorded in one atomic two-root transfer; the shared template stays globally held
+by COW_TEMPLATE and is borrowed by both roots. Huge/occupied leaves refuse instead
+of being overwritten. A construction/metadata refusal restores both roots and
+invalidates both contexts before freeing new tables and the uncommitted template;
+live ownership records and COW globals stay unchanged.
+
+A write fault on the recorded read-only template copies into a journal-owned
+private page, updates the leaf and records the frame before commit. Metadata
+refusal restores and invalidates the read-only leaf before freeing the new page.
+Unknown roots and non-template leaves refuse. BSP IRQ masking covers publication.
+The five x86 boot gates require real setup/copy refusal selfchecks preserving
+PTEs, allocator usage and record counts, followed by successful private-table and
+copy ownership, plus existing sibling-template/COW and IPC/DMA/user-fault gates.
+Host tests exercise the actual journal and ledger for two-root atomicity and free
+ordering. No unsafe code is added.
+
+This is the existing x86 boot-template subset, not general fork or COW on all
+three ISAs. Shared-template reference lifetime, image reservations, capabilities,
+DMA and TLB/PCID quiescence still need protocols before last-root teardown; no
+active root or committed private frame is reclaimed.
