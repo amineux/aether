@@ -302,4 +302,137 @@ mod tests {
         let local = FabricAddr::new(here, 0x40);
         assert_eq!(map_fabric(here, local).unwrap().0, 0x40);
     }
+    /// Records which default method forwarded where, so the trait's default
+    /// bodies can be checked rather than assumed.
+    #[derive(Default)]
+    struct Recorder {
+        submits: u32,
+        noi_admits: Vec<(u32, u32)>,
+        mapped: Vec<MapRequest>,
+    }
+
+    impl AccelDevice for Recorder {
+        fn probe(&mut self) -> Result<AccelInfo, HalError> {
+            Err(HalError::NotFound)
+        }
+        fn submit(&mut self, _job: &AccelJobDesc) -> Result<u32, HalError> {
+            self.submits += 1;
+            Ok(40 + self.submits)
+        }
+        fn admit_noi(&mut self, tenant: u32, demand: u32) -> Result<u32, HalError> {
+            self.noi_admits.push((tenant, demand));
+            Ok(1000 + demand)
+        }
+        fn poll(&mut self) -> Option<Completion> {
+            None
+        }
+        fn map(&mut self, req: MapRequest) -> Result<PhysAddr, HalError> {
+            self.mapped.push(req);
+            if req.len == 0 {
+                return Err(HalError::BadArg);
+            }
+            Ok(PhysAddr(req.guest_pa.0 + 0x8000_0000))
+        }
+        fn translate(&self, guest_pa: PhysAddr) -> Option<PhysAddr> {
+            (guest_pa.0 != 0).then(|| PhysAddr(guest_pa.0 + 0x8000_0000))
+        }
+        fn name(&self) -> &'static str {
+            "recorder"
+        }
+    }
+
+    fn nop_job() -> AccelJobDesc {
+        AccelJobDesc::matmul_i32(1, 1, 1, PhysAddr(0), PhysAddr(0), PhysAddr(0), 1)
+    }
+
+    #[test]
+    fn default_queue_methods_are_unsupported_except_queue_zero_submit() {
+        let mut d = Recorder::default();
+        let job = nop_job();
+        // Queue 0 is the device-shaped default and forwards to `submit`.
+        assert_eq!(d.submit_queue(0, &job), Ok(41));
+        assert_eq!(d.submits, 1);
+        // Any other queue is refused without reaching `submit`.
+        for q in [1u16, 2, u16::MAX] {
+            assert_eq!(d.submit_queue(q, &job), Err(HalError::Unsupported));
+        }
+        assert_eq!(d.submits, 1);
+        assert_eq!(d.create_queue(0, 0, 0), Err(HalError::Unsupported));
+        assert_eq!(d.suspend_queue(0), Err(HalError::Unsupported));
+        assert_eq!(d.resume_queue(0), Err(HalError::Unsupported));
+    }
+
+    #[test]
+    fn default_soft_partition_and_sva_methods_advertise_nothing() {
+        let mut d = Dummy;
+        assert_eq!(d.noi_is_milli(1), None);
+        assert_eq!(d.admit_noi(1, 10), Err(HalError::Unsupported));
+        // The class-tagged default ignores the class and calls `admit_noi`.
+        for class in [FlowClass::Gradient, FlowClass::Curl, FlowClass::Harmonic] {
+            assert_eq!(d.admit_noi_class(1, 10, class), Err(HalError::Unsupported));
+        }
+        assert_eq!(d.bind_queue_ctx(0, 0), Err(HalError::Unsupported));
+        assert_eq!(d.migrate_queue_ctx(0, 1), Err(HalError::Unsupported));
+        assert_eq!(
+            d.unmap_va(0, PhysAddr(0x40_0000)),
+            Err(HalError::Unsupported)
+        );
+        assert_eq!(d.create_green_ctx(1, 1), Err(HalError::Unsupported));
+
+        // A backend that implements `admit_noi` but not the class form gets
+        // the same answer for every class, and sees the tenant and demand.
+        let mut r = Recorder::default();
+        assert_eq!(r.admit_noi_class(3, 7, FlowClass::Curl), Ok(1007));
+        assert_eq!(r.admit_noi_class(3, 7, FlowClass::Harmonic), Ok(1007));
+        assert_eq!(r.noi_admits, vec![(3, 7), (3, 7)]);
+    }
+
+    #[test]
+    fn default_map_window_forwards_the_window_request_to_map() {
+        use aether_core::iommu::StreamId;
+        use aether_core::types::TenantId;
+        use aether_core::window::WindowKind;
+        let mut r = Recorder::default();
+        let sid = StreamId::accel(
+            aether_core::types::ChipletId(0),
+            aether_core::types::TileId(2),
+            1,
+        );
+        let win = TypedWindow::new(PhysAddr(0x2000), 0x1000, WindowKind::Hbm, sid, TenantId(1));
+        assert_eq!(r.map_window(win), Ok(PhysAddr(0x2000 + 0x8000_0000)));
+        assert_eq!(r.mapped, vec![win.request()]);
+        assert_eq!(r.mapped[0].stream_id, sid.raw());
+        assert_eq!(
+            (r.mapped[0].guest_pa, r.mapped[0].len),
+            (PhysAddr(0x2000), 0x1000)
+        );
+
+        // A zero-length window is refused by `map`, not silently pinned.
+        let empty = TypedWindow::new(PhysAddr(0x2000), 0, WindowKind::Dram, sid, TenantId(1));
+        assert_eq!(r.map_window(empty), Err(HalError::BadArg));
+        assert_eq!(r.mapped.len(), 2);
+    }
+
+    #[test]
+    fn default_unmap_is_a_noop_and_translate_stream_falls_back_to_translate() {
+        let mut d = Dummy;
+        // Documented default: backends without an unmap path accept it.
+        assert_eq!(d.unmap(PhysAddr(0x1000)), Ok(()));
+        assert_eq!(d.translate(PhysAddr(0x1000)), None);
+        assert_eq!(d.translate_stream(5, PhysAddr(0x1000)), None);
+
+        // The default `translate_stream` ignores the stream and asks `translate`.
+        let r = Recorder::default();
+        assert_eq!(
+            r.translate(PhysAddr(0x40)),
+            Some(PhysAddr(0x40 + 0x8000_0000))
+        );
+        for stream in [0u32, 1, 0xDEAD_BEEF] {
+            assert_eq!(
+                r.translate_stream(stream, PhysAddr(0x40)),
+                r.translate(PhysAddr(0x40))
+            );
+            assert_eq!(r.translate_stream(stream, PhysAddr(0)), None);
+        }
+    }
 }
