@@ -5,6 +5,26 @@ Aether has **no customer contact yet** (see the Behind section of
 the plan for the first conversations. It names no companies or people; add
 prospects only in a private record, from a real source.
 
+## First demo invitation
+
+Personalize the first sentence with the team's public runtime or SDK.
+Send this privately to the engineer who owns runtime validation.
+
+> I saw your work on [runtime]. When customers run two workloads on one
+> accelerator, how does your team check that a fault in one leaves the other
+> running? I built Aether, a host-side prototype that lets an engineer inspect
+> a permitted submission and a refused cross-tenant operation. Would you have
+> 20 minutes to walk through how you test this today? I can show the same two
+> cases on my laptop and share a reproducible example afterward.
+
+On the call, ask for the last release where this affected a test, a customer
+decision or engineering time. If they have a recent example, ask which test
+they would keep and what their current setup costs them. Ask permission to
+send the evidence pack. Agree who will run one relevant case by what date
+and what result would justify trying it with their workload. If workloads
+always run in a single trust domain, record that and ask which requirement
+actually drives their validation work.
+
 ## What the harness offers an NPU runtime team today
 
 Everything below runs on a laptop from `main` with host software models. It is
@@ -18,7 +38,7 @@ not hardware isolation, not a benchmark and not a partner result.
   Starting point: `examples/isolation-kit/template` (all 15 classes `n/a`
   until filled in), steps in [ISOLATION_KIT.md](ISOLATION_KIT.md).
 - **A named refusal catalogue.** `make red-team` prints 100 `result=refused`
-  lines (98 named attacks plus one seeded tenant fuzz) against the software
+  lines (99 named single-attack lines plus one seeded tenant fuzz) against the software
   SMMU, NoI, fabric and capability model. Each line is a test case a team can
   copy into its own suite. `make red-team-json` writes the same 100 lines as JSON
   (`build/redteam.json`: attack, class, API, error variant, result, line).
