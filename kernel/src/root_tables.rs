@@ -1,6 +1,6 @@
-//! Private frame ownership: initial tables and committed anonymous mappings.
+//! Private frame ownership: initial tables, anonymous mappings and COW copies.
 //! This is not a complete aspace ledger: image reservations, borrowed tables,
-//! later COW tables/data, capabilities and DMA have separate lifetimes.
+//! shared COW template references, capabilities and DMA have separate lifetimes.
 //! No removal/root-reuse API exists until those lifetimes are accounted for.
 
 #[derive(Clone, Copy)]
@@ -10,6 +10,7 @@ struct Entry<const F: usize> {
     len: usize,
 }
 
+#[derive(Clone)]
 pub struct RootTables<const R: usize, const F: usize> {
     entries: [Entry<F>; R],
 }
@@ -83,6 +84,26 @@ impl<const R: usize, const F: usize> RootTables<R, F> {
         let entry = &mut self.entries[index];
         entry.frames[len..len + frames.len()].copy_from_slice(frames);
         entry.len += frames.len();
+        true
+    }
+
+    /// Atomic two-root table transfer for boot COW setup. Stage metadata only;
+    /// a refusal on either root must leave both live records unchanged.
+    #[allow(dead_code)] // COW setup is currently x86-only; host tests cover it.
+    pub fn append_pair(&mut self, first: (u64, &[u64]), second: Option<(u64, &[u64])>) -> bool {
+        if second.is_some_and(|(root, _)| root == first.0) {
+            return false;
+        }
+        let mut staged = self.clone();
+        if !staged.append(first.0, first.1) {
+            return false;
+        }
+        if let Some((root, frames)) = second {
+            if !staged.append(root, frames) {
+                return false;
+            }
+        }
+        *self = staged;
         true
     }
 

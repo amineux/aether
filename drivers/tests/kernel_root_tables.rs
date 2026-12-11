@@ -216,3 +216,89 @@ fn committed_data_and_table_frames_remain_owned_after_journal_reset() {
         Some(&[0x1000, 0x2000, 0x3000, 0x4000][..])
     );
 }
+
+#[test]
+fn second_root_refusal_cannot_publish_first_root_prefix() {
+    let mut r = RootTables::<2, 3>::new();
+    assert!(r.record(0x1000, &[0x1000, 0x2000]));
+    assert!(r.record(0x8000, &[0x8000, 0x9000, 0xA000]));
+    assert!(!r.append_pair((0x1000, &[0x3000]), Some((0x8000, &[0xB000]))));
+    assert_eq!(r.frames(0x1000), Some(&[0x1000, 0x2000][..]));
+    assert_eq!(r.frames(0x8000), Some(&[0x8000, 0x9000, 0xA000][..]));
+    assert!(r.append_pair((0x1000, &[0x3000]), Some((0x8000, &[]))));
+    assert_eq!(r.frames(0x1000), Some(&[0x1000, 0x2000, 0x3000][..]));
+}
+
+#[test]
+fn pair_checks_pending_aliases_unknown_roots_and_same_root_before_publishing() {
+    let mut r = RootTables::<2, 4>::new();
+    assert!(r.record(0x1000, &[0x1000, 0x2000]));
+    assert!(r.record(0x8000, &[0x8000, 0x9000]));
+    for (root, frames) in [
+        (0x8000, vec![0x3000]),
+        (0xA000, vec![0x4000]),
+        (0x1000, vec![0x4000]),
+    ] {
+        assert!(!r.append_pair((0x1000, &[0x3000]), Some((root, &frames))));
+        assert_eq!(r.frames(0x1000), Some(&[0x1000, 0x2000][..]));
+        assert_eq!(r.frames(0x8000), Some(&[0x8000, 0x9000][..]));
+    }
+    assert!(r.append_pair((0x1000, &[0x3000]), Some((0x8000, &[0x4000]))));
+    assert!(r.append_pair((0x1000, &[]), None));
+}
+
+#[test]
+fn refused_shared_setup_restores_both_roots_before_freeing_template_and_tables() {
+    let mut r = RootTables::<2, 2>::new();
+    assert!(r.record(0x1000, &[0x1000]));
+    assert!(r.record(0x8000, &[0x8000, 0x9000]));
+    let mut tx = page_transaction::PageTransaction::new();
+    for pa in [0x7000, 0x3000, 0x4000] {
+        assert_eq!(tx.allocate(|| Some(pa)), Some(pa));
+    }
+    assert!(tx.write(0x1010, 0x3007, |_| 0, |_, _| {}));
+    assert!(tx.write(0x8010, 0x4007, |_| 0, |_, _| {}));
+    assert!(!tx.commit(|_| r.append_pair((0x1000, &[0x3000]), Some((0x8000, &[0x4000])))));
+    let events = RefCell::new(Vec::new());
+    tx.rollback(
+        |slot, _| events.borrow_mut().push(("restore", slot)),
+        || {
+            events.borrow_mut().push(("invalidate", 0x1000));
+            events.borrow_mut().push(("invalidate", 0x8000));
+        },
+        |pa| events.borrow_mut().push(("free", pa)),
+    );
+    assert_eq!(
+        *events.borrow(),
+        [
+            ("restore", 0x8010),
+            ("restore", 0x1010),
+            ("invalidate", 0x1000),
+            ("invalidate", 0x8000),
+            ("free", 0x4000),
+            ("free", 0x3000),
+            ("free", 0x7000)
+        ]
+    );
+    assert_eq!(r.frames(0x1000), Some(&[0x1000][..]));
+    assert_eq!(r.frames(0x8000), Some(&[0x8000, 0x9000][..]));
+}
+
+#[test]
+fn refused_private_copy_restores_readonly_leaf_without_freeing_shared_template() {
+    let mut r = RootTables::<1, 1>::new();
+    assert!(r.record(0x1000, &[0x1000]));
+    let mut tx = page_transaction::PageTransaction::new();
+    assert_eq!(tx.allocate(|| Some(0x3000)), Some(0x3000));
+    let leaf = std::cell::Cell::new(0x7005);
+    assert!(tx.write(0x2000, 0x3007, |_| leaf.get(), |_, v| leaf.set(v)));
+    assert!(!tx.commit(|frames| r.append(0x1000, frames)));
+    let mut freed = Vec::new();
+    tx.rollback(
+        |_, old| leaf.set(old),
+        || assert_eq!(leaf.get(), 0x7005),
+        |pa| freed.push(pa),
+    );
+    assert_eq!(freed, [0x3000]);
+    assert_eq!(r.frames(0x1000), Some(&[0x1000][..]));
+}

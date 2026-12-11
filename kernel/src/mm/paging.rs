@@ -635,41 +635,54 @@ fn cow_pte_pa(root: u64, va: u64) -> Option<u64> {
     Some(pt + i1 as u64 * 8)
 }
 
-/// Map one USER + present + !RW 4 KiB page at `va` in `root`.
+/// Map one borrowed, read-only COW template page. Return only a newly
+/// allocated private table; the template is never a root-owned private frame.
 #[cfg(target_arch = "x86_64")]
-fn map_cow_4k(root: u64, va: u64, phys: u64) -> bool {
-    let root = root & !0xFFF;
+fn map_cow_4k(root: u64, va: u64, phys: u64, tx: &mut PageTransaction) -> Result<Option<u64>, ()> {
     let i3 = ((va >> 30) & 0x1FF) as usize;
     let i2 = ((va >> 21) & 0x1FF) as usize;
     let i1 = ((va >> 12) & 0x1FF) as usize;
     if i3 != 0 || i2 == 0 {
-        return false;
+        return Err(());
     }
     let pml4e = read64(root);
     if pml4e & P == 0 {
-        return false;
+        return Err(());
     }
-    write64(root, pml4e | US);
     let pdpt = pml4e & 0x000F_FFFF_FFFF_F000;
     let pdpte = read64(pdpt);
     if pdpte & P == 0 || pdpte & PS != 0 {
-        return false;
+        return Err(());
     }
-    write64(pdpt, pdpte | US);
+    if !tx.write(root, pml4e | US, read64, write64) || !tx.write(pdpt, pdpte | US, read64, write64)
+    {
+        return Err(());
+    }
     let pd = pdpte & 0x000F_FFFF_FFFF_F000;
     let pde = read64(pd + i2 as u64 * 8);
-    let pt = if pde & P != 0 && pde & PS == 0 {
-        pde & 0x000F_FFFF_FFFF_F000
+    let (pt, owned) = if pde & P != 0 {
+        if pde & PS != 0 {
+            return Err(());
+        }
+        (pde & 0x000F_FFFF_FFFF_F000, None)
     } else {
-        let Some(pt) = alloc_zeroed_page() else {
-            return false;
-        };
-        write64(pd + i2 as u64 * 8, (pt & !0xFFF) | P | RW | US);
-        pt
+        let pt = tx.allocate(alloc_zeroed_page).ok_or(())?;
+        if !tx.write(
+            pd + i2 as u64 * 8,
+            (pt & !0xFFF) | P | RW | US,
+            read64,
+            write64,
+        ) {
+            return Err(());
+        }
+        (pt, Some(pt))
     };
-    write64(pt + i1 as u64 * 8, (phys & !0xFFF) | P | US);
+    let slot = pt + i1 as u64 * 8;
+    if read64(slot) & P != 0 || !tx.write(slot, (phys & !0xFFF) | P | US, read64, write64) {
+        return Err(());
+    }
     invalidate_aspace(root);
-    true
+    Ok(owned)
 }
 
 /// Map one USER + present + RW 4 KiB anonymous page at `va` in `root`.
@@ -729,29 +742,78 @@ fn map_anon_4k(root: u64, va: u64, phys: u64, tx: &mut PageTransaction) -> bool 
     true
 }
 
-/// Shared 4 KiB template in `/init` and optional `/probe`. Same PA,
-/// USER + RO, until a write fault. SoftNPU stays on kernel CR3.
+/// Build both borrowed template mappings with one undo journal. Keep the
+/// shared template separate from the private tables assigned to each root.
 #[cfg(target_arch = "x86_64")]
-pub fn install_shared_cow(init_cr3: u64, probe_cr3: Option<u64>) -> bool {
-    let Some(pa) = alloc_zeroed_page() else {
-        println!("[mm] cow FAIL (no frame for template)");
+fn install_cow_transaction(
+    init: u64,
+    probe: Option<u64>,
+    record: impl FnOnce(Option<u64>, Option<u64>) -> bool,
+) -> Option<u64> {
+    let ie = crate::arch::irq::save_disable();
+    let registered = {
+        let records = PRIVATE_FRAMES.lock();
+        records.frames(init).is_some() && probe.is_none_or(|p| records.frames(p).is_some())
+    };
+    if COW_TEMPLATE.load(Ordering::Acquire) != 0 || probe == Some(init) || !registered {
+        crate::arch::irq::restore(ie);
+        return None;
+    }
+    let mut tx = PageTransaction::new();
+    let result = (|| {
+        let pa = tx.allocate(alloc_zeroed_page)?;
+        unsafe {
+            core::ptr::write_volatile(phys_va(pa) as *mut u64, COW_TEMPLATE_WORD);
+        }
+        let init_table = map_cow_4k(init, USER_COW_BASE, pa, &mut tx).ok()?;
+        let probe_table = if let Some(p) = probe {
+            map_cow_4k(p, USER_COW_BASE, pa, &mut tx).ok()?
+        } else {
+            None
+        };
+        if !tx.commit(|_| record(init_table, probe_table)) {
+            return None;
+        }
+        Some(pa)
+    })();
+    if result.is_none() {
+        tx.rollback(
+            write64,
+            || {
+                invalidate_aspace(init);
+                if let Some(p) = probe {
+                    invalidate_aspace(p);
+                }
+            },
+            |pa| frame::free(PhysAddr(pa)),
+        );
+    }
+    crate::arch::irq::restore(ie);
+    result
+}
+
+/// Shared 4 KiB template in /init and optional /probe. Own the shared page
+/// globally; record newly allocated private tables atomically across roots.
+#[cfg(target_arch = "x86_64")]
+pub fn install_shared_cow(init: u64, probe: Option<u64>) -> bool {
+    let ie = crate::arch::irq::save_disable();
+    let pa = install_cow_transaction(init, probe, |init_table, probe_table| {
+        let first = [init_table.unwrap_or(0)];
+        let second = [probe_table.unwrap_or(0)];
+        PRIVATE_FRAMES.lock().append_pair(
+            (init, &first[..usize::from(init_table.is_some())]),
+            probe.map(|p| (p, &second[..usize::from(probe_table.is_some())])),
+        )
+    });
+    let Some(pa) = pa else {
+        println!("[mm] cow FAIL (transaction)");
+        crate::arch::irq::restore(ie);
         return false;
     };
-    unsafe {
-        core::ptr::write_volatile(phys_va(pa) as *mut u64, COW_TEMPLATE_WORD);
-    }
-    if !map_cow_4k(init_cr3, USER_COW_BASE, pa) {
-        println!("[mm] cow FAIL (map /init)");
-        return false;
-    }
-    if let Some(p) = probe_cr3 {
-        if !map_cow_4k(p, USER_COW_BASE, pa) {
-            println!("[mm] cow FAIL (map /probe)");
-            return false;
-        }
-    }
     COW_TEMPLATE.store(pa, Ordering::Release);
-    COW_PROBE_CR3.store(probe_cr3.unwrap_or(0) & !0xFFF, Ordering::Release);
+    COW_PROBE_CR3.store(probe.unwrap_or(0), Ordering::Release);
+    crate::arch::irq::restore(ie);
+    write_str("[mm] cow private page-table ownership recorded\r\n");
     write_str("[mm] cow shared va=");
     write_hex(USER_COW_BASE);
     write_str(" pa=");
@@ -759,6 +821,41 @@ pub fn install_shared_cow(init_cr3: u64, probe_cr3: Option<u64>) -> bool {
     write_str(" ro (/init + /probe; not POSIX mmap)");
     console::nl();
     true
+}
+
+/// Before the real boot setup, refuse metadata after both native mappings
+/// exist. Both roots, ownership counts, globals and allocator must be unchanged.
+#[cfg(target_arch = "x86_64")]
+pub fn cow_setup_rollback_selfcheck(init: u64, probe: Option<u64>) -> bool {
+    let ie = crate::arch::irq::save_disable();
+    let snapshot = || {
+        let counts = {
+            let records = PRIVATE_FRAMES.lock();
+            (
+                records.frames(init).map(|f| f.len()),
+                probe.and_then(|p| records.frames(p).map(|f| f.len())),
+            )
+        };
+        (
+            anon_walk(init, USER_COW_BASE).map(|w| (w.phys.0, w.user, w.writable, w.huge_2m)),
+            probe
+                .and_then(|p| anon_walk(p, USER_COW_BASE))
+                .map(|w| (w.phys.0, w.user, w.writable, w.huge_2m)),
+            counts,
+            frame::used(),
+            COW_TEMPLATE.load(Ordering::Acquire),
+            COW_PROBE_CR3.load(Ordering::Acquire),
+        )
+    };
+    let before = snapshot();
+    let mut attempted = false;
+    let result = install_cow_transaction(init, probe, |a, b| {
+        attempted = a.is_some() && (probe.is_none() || b.is_some());
+        false
+    });
+    let ok = attempted && result.is_none() && snapshot() == before;
+    crate::arch::irq::restore(ie);
+    ok
 }
 
 /// #PF from ring-3: present + write + user on the shared COW VA.
@@ -779,26 +876,62 @@ pub fn handle_user_cow(cr2: u64, err: u64) -> bool {
 }
 
 #[cfg(target_arch = "x86_64")]
-fn handle_cow_fault(root: u64, va: u64) -> bool {
-    let Some(slot) = cow_pte_pa(root, va) else {
-        return false;
-    };
-    let pte = read64(slot);
-    if pte & P == 0 || pte & US == 0 || pte & RW != 0 {
-        return false;
-    }
-    let old = pte & 0x000F_FFFF_FFFF_F000;
+fn copy_cow_transaction(
+    root: u64,
+    va: u64,
+    record: impl FnOnce(&[u64]) -> bool,
+) -> Option<(u64, u64)> {
     let ie = crate::arch::irq::save_disable();
-    let Some(new) = alloc_zeroed_page() else {
+    if va & !0xFFF != USER_COW_BASE || PRIVATE_FRAMES.lock().frames(root).is_none() {
         crate::arch::irq::restore(ie);
+        return None;
+    }
+    let mut tx = PageTransaction::new();
+    let result = (|| {
+        let slot = cow_pte_pa(root, va)?;
+        let pte = read64(slot);
+        let old = pte & 0x000F_FFFF_FFFF_F000;
+        if pte & P == 0
+            || pte & US == 0
+            || pte & RW != 0
+            || old == 0
+            || old != COW_TEMPLATE.load(Ordering::Acquire)
+        {
+            return None;
+        }
+        let new = tx.allocate(alloc_zeroed_page)?;
+        unsafe {
+            core::ptr::copy_nonoverlapping(
+                phys_va(old) as *const u8,
+                phys_va(new) as *mut u8,
+                4096,
+            );
+        }
+        if !tx.write(slot, (new & !0xFFF) | P | RW | US, read64, write64) {
+            return None;
+        }
+        invalidate_aspace(root);
+        if !tx.commit(record) {
+            return None;
+        }
+        Some((old, new))
+    })();
+    if result.is_none() {
+        rollback_anon(&mut tx, root);
+    }
+    crate::arch::irq::restore(ie);
+    result
+}
+
+#[cfg(target_arch = "x86_64")]
+fn handle_cow_fault(root: u64, va: u64) -> bool {
+    let result = copy_cow_transaction(root, va, |frames| {
+        PRIVATE_FRAMES.lock().append(root, frames)
+    });
+    let Some((old, new)) = result else {
         return false;
     };
-    unsafe {
-        core::ptr::copy_nonoverlapping(phys_va(old) as *const u8, phys_va(new) as *mut u8, 4096);
-    }
-    write64(slot, (new & !0xFFF) | P | RW | US);
-    invalidate_aspace(root);
-    crate::arch::irq::restore(ie);
+    write_str("[mm] cow private frame ownership recorded\r\n");
     write_str("[mm] cow fault va=");
     write_hex(va & !0xFFF);
     write_str(" old=");
@@ -808,6 +941,30 @@ fn handle_cow_fault(root: u64, va: u64) -> bool {
     console::nl();
     let _ = prove_cow(root, old, new);
     true
+}
+
+#[cfg(target_arch = "x86_64")]
+pub fn cow_copy_rollback_selfcheck(root: u64) -> bool {
+    let ie = crate::arch::irq::save_disable();
+    let snapshot = || {
+        (
+            cow_pte_pa(root, USER_COW_BASE).map(read64),
+            frame::used(),
+            PRIVATE_FRAMES.lock().frames(root).map(|f| f.len()),
+        )
+    };
+    let before = snapshot();
+    let mut attempted = false;
+    let result = copy_cow_transaction(root, USER_COW_BASE, |frames| {
+        attempted = frames.len() == 1;
+        false
+    });
+    let ok = attempted && result.is_none() && snapshot() == before;
+    crate::arch::irq::restore(ie);
+    if ok {
+        write_str("[mm] cow ownership refusal preserves mappings and frame count\r\n");
+    }
+    ok
 }
 
 /// Serial proof: this aspace is private; `/probe` still names the template.
@@ -827,7 +984,8 @@ fn prove_cow(broken_root: u64, old: u64, new: u64) -> bool {
             .map(|w| w.user && !w.writable && w.phys.0 == template && w.phys.0 == old)
             .unwrap_or(false)
     };
-    let word_ok = unsafe { core::ptr::read_volatile(phys_va(new) as *const u64) } == COW_TEMPLATE_WORD;
+    let word_ok =
+        unsafe { core::ptr::read_volatile(phys_va(new) as *const u64) } == COW_TEMPLATE_WORD;
     let k = kernel_cr3();
     let k_ok = !user_mapped(k, USER_COW_BASE);
     if init_ok && probe_ok && word_ok && k_ok {
@@ -994,7 +1152,10 @@ pub fn smep_enabled() -> bool {
 pub fn stac() {
     if SMAP_ON.load(Ordering::Relaxed) {
         unsafe {
-            core::arch::asm!(".byte 0x0f, 0x01, 0xcb", options(nomem, nostack, preserves_flags));
+            core::arch::asm!(
+                ".byte 0x0f, 0x01, 0xcb",
+                options(nomem, nostack, preserves_flags)
+            );
         }
     }
 }
@@ -1004,7 +1165,10 @@ pub fn stac() {
 pub fn clac() {
     if SMAP_ON.load(Ordering::Relaxed) {
         unsafe {
-            core::arch::asm!(".byte 0x0f, 0x01, 0xca", options(nomem, nostack, preserves_flags));
+            core::arch::asm!(
+                ".byte 0x0f, 0x01, 0xca",
+                options(nomem, nostack, preserves_flags)
+            );
         }
     }
 }
@@ -1115,9 +1279,7 @@ pub fn prove_aspace(init_cr3: u64, probe_cr3: Option<u64>) -> bool {
 
     let ok = init_ok && probe_ok && smep_enabled() && smap_enabled();
     if ok {
-        println!(
-            "[mm] aspace isolate ok (task-local USER leaves + SMEP/SMAP + KPTI trampoline)"
-        );
+        println!("[mm] aspace isolate ok (task-local USER leaves + SMEP/SMAP + KPTI trampoline)");
         println!(
             "[mm] kpti ok (user CR3: no HH, no identity DMA; trampoline only; not Meltdown-complete)"
         );
@@ -1880,9 +2042,7 @@ pub unsafe fn walk_in(root: u64, va: u64) -> Option<Walk> {
 #[cfg(target_arch = "aarch64")]
 pub unsafe fn walk(va: u64) -> Option<Walk> {
     // SAFETY: ttbr0_root() is the live TTBR0 root, which satisfies walk_in's contract.
-    unsafe {
-        walk_in(ttbr0_root(), va)
-    }
+    unsafe { walk_in(ttbr0_root(), va) }
 }
 
 #[cfg(target_arch = "aarch64")]
