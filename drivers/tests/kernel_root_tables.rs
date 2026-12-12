@@ -302,3 +302,77 @@ fn refused_private_copy_restores_readonly_leaf_without_freeing_shared_template()
     assert_eq!(freed, [0x3000]);
     assert_eq!(r.frames(0x1000), Some(&[0x1000][..]));
 }
+
+#[test]
+fn image_spans_are_exact_adjacent_and_separate_from_private_frame_capacity() {
+    let mut r = RootTables::<2, 2>::new();
+    let image = (0x20_0000, 0x40_0000);
+    assert!(r.record_image(0x1000, &[0x1000], image));
+    assert!(r.record_image(0x2000, &[0x2000], (image.1, image.1 + 0x1000)));
+    assert_eq!(r.image(0x1000), Some(image));
+    assert_eq!(r.image(0x2000), Some((image.1, image.1 + 0x1000)));
+    for root in [0, 0x1001, 0x3000] {
+        assert_eq!(r.image(root), None);
+    }
+    for pa in [image.0, image.1 - 0x1000, image.1] {
+        assert!(!r.append(0x1000, &[pa])); // Includes peer image.
+    }
+    assert!(r.append(0x1000, &[image.1 + 0x1000])); // Exclusive endpoint.
+    assert_eq!(r.frames(0x1000), Some(&[0x1000, image.1 + 0x1000][..]));
+    assert_eq!(r.image(0x1000), Some(image));
+}
+
+#[test]
+fn invalid_or_aliased_image_records_publish_neither_tables_nor_spans() {
+    let mut r = RootTables::<2, 4>::new();
+    let image = (0x20_0000, 0x40_0000);
+    assert!(r.record_image(0x1000, &[0x1000, 0x2000], image));
+    for span in [
+        (0, 0x1000),
+        (0x5001, 0x6000),
+        (0x5000, 0x6001),
+        (0x6000, 0x5000),
+        (0x5000, 0x5000),
+        (0x50_0000, 0x70_1000),
+        (0x20_0000, 0x20_1000),
+        (0x3F_F000, 0x40_1000),
+        (0x1F_F000, 0x20_1000), // Overlap either end of prior image.
+        (0x1000, 0x3000),       // Prior private tables.
+        (0x8000, 0xA000),       // Incoming private tables.
+        (u64::MAX - 0xFFF, 0),
+    ] {
+        assert!(!r.record_image(0x8000, &[0x8000, 0x9000], span));
+        assert_eq!(r.frames(0x8000), None);
+        assert_eq!(r.image(0x8000), None);
+        assert_eq!(r.frames(0x1000), Some(&[0x1000, 0x2000][..]));
+        assert_eq!(r.image(0x1000), Some(image));
+    }
+    // Table-only and image-bearing records must both refuse prior image aliases.
+    assert!(!r.record(image.0, &[image.0]));
+    assert!(!r.record_image(0x8000, &[0x8000, image.0], (0x50_0000, 0x60_0000)));
+    assert!(r.record_image(0x8000, &[0x8000, 0x9000], (0x50_0000, 0x60_0000)));
+}
+
+#[test]
+fn refused_image_metadata_preserves_capacity_and_two_root_cow_atomicity() {
+    let mut r = RootTables::<2, 2>::new();
+    assert!(r.record_image(0x1000, &[0x1000], (0x20_0000, 0x40_0000)));
+    // Ordinary record validation must also leave no span on failure.
+    for (root, frames) in [
+        (0x8000, vec![]),
+        (0x8000, vec![0x9000]),
+        (0x8000, vec![0x8000, 0x9000, 0xA000]),
+        (0x1000, vec![0x1000]),
+    ] {
+        assert!(!r.record_image(root, &frames, (0x50_0000, 0x60_0000)));
+        assert_eq!(r.image(0x8000), None);
+    }
+    assert!(r.record_image(0x8000, &[0x8000], (0x50_0000, 0x60_0000)));
+    assert!(!r.record_image(0xA000, &[0xA000], (0x70_0000, 0x80_0000)));
+    assert!(!r.append_pair((0x1000, &[0x3000]), Some((0x8000, &[0x50_0000]))));
+    assert_eq!(r.frames(0x1000), Some(&[0x1000][..]));
+    assert_eq!(r.image(0x1000), Some((0x20_0000, 0x40_0000)));
+    assert_eq!(r.image(0x8000), Some((0x50_0000, 0x60_0000)));
+    assert_eq!(r.image(0xA000), None);
+    assert!(r.append_pair((0x1000, &[0x3000]), Some((0x8000, &[0x9000]))));
+}
