@@ -710,4 +710,257 @@ mod tests {
         assert!(!race.is_empty());
         assert_eq!(race.len(), CP_CMD_SIZE);
     }
+
+    #[test]
+    fn validate_refuses_header_fields_before_relocs() {
+        let (iommu, sid, iova) = setup();
+        let good = demo_matmul_cmd(sid, iova);
+        // Field + SID + SET_SID checks (8) plus three relocs, no bias.
+        assert_eq!(validate_cp_cmd(&good, &iommu, Some(sid)), Ok(11));
+        assert_eq!(validate_cp_cmd(&good, &iommu, None), Ok(11));
+
+        let mut bad = good;
+        bad.magic ^= 1;
+        assert_eq!(
+            validate_cp_cmd(&bad, &iommu, Some(sid)),
+            Err(HalError::BadArg)
+        );
+        for (field, value) in [(0usize, 7u8), (1, 3), (2, 6), (3, 3)] {
+            let mut bad = good;
+            match field {
+                0 => bad.opcode = value,
+                1 => bad.dtype = value,
+                2 => bad.space = value,
+                _ => bad.phase = value,
+            }
+            assert_eq!(
+                validate_cp_cmd(&bad, &iommu, Some(sid)),
+                Err(HalError::Fault),
+                "field {field} value {value}"
+            );
+        }
+        let mut bad = good;
+        bad.flags |= 1 << 2;
+        assert_eq!(
+            validate_cp_cmd(&bad, &iommu, Some(sid)),
+            Err(HalError::Fault)
+        );
+        // Same STE, wrong SSID: refused even without an expected SID.
+        let mut bad = good;
+        bad.stream_id = StreamId::accel(ChipletId(0), aether_core::types::TileId(2), 0).raw();
+        assert_eq!(validate_cp_cmd(&bad, &iommu, None), Err(HalError::Fault));
+        // A well-formed SID that is not the expected one is refused.
+        let other = StreamId::accel(ChipletId(0), aether_core::types::TileId(3), CP_SSID);
+        assert_eq!(
+            validate_cp_cmd(&good, &iommu, Some(other)),
+            Err(HalError::Fault)
+        );
+    }
+
+    #[test]
+    fn nop_needs_no_set_sid_and_carries_no_relocs() {
+        let (iommu, sid, iova) = setup();
+        let mut nop = demo_matmul_cmd(sid, iova);
+        nop.opcode = AccelOp::Nop as u32 as u8;
+        nop.flags = 0;
+        nop.iova_a = 0;
+        nop.iova_b = 0;
+        nop.iova_c = 0;
+        assert_eq!(validate_cp_cmd(&nop, &iommu, Some(sid)), Ok(7));
+        for which in 0..4 {
+            let mut bad = nop;
+            match which {
+                0 => bad.iova_a = iova.0,
+                1 => bad.iova_b = iova.0,
+                2 => bad.iova_c = iova.0,
+                _ => bad.iova_bias = iova.0,
+            }
+            assert_eq!(
+                validate_cp_cmd(&bad, &iommu, Some(sid)),
+                Err(HalError::Fault),
+                "nop reloc {which}"
+            );
+        }
+        // A non-Nop op without SET_SID is refused even with valid relocs.
+        let mut no_sid = demo_matmul_cmd(sid, iova);
+        no_sid.flags = 0;
+        assert_eq!(
+            validate_cp_cmd(&no_sid, &iommu, Some(sid)),
+            Err(HalError::Fault)
+        );
+    }
+
+    #[test]
+    fn bias_reloc_only_with_has_bias_flag() {
+        let (iommu, sid, iova) = setup();
+        let mut stray = demo_matmul_cmd(sid, iova);
+        stray.iova_bias = iova.0 + 48;
+        assert_eq!(
+            validate_cp_cmd(&stray, &iommu, Some(sid)),
+            Err(HalError::Fault)
+        );
+        let mut biased = stray;
+        biased.flags |= CP_FLAG_HAS_BIAS;
+        assert_eq!(validate_cp_cmd(&biased, &iommu, Some(sid)), Ok(12));
+        // HAS_BIAS with a bias outside the pin is refused like any reloc.
+        biased.iova_bias = iova.0 + 0x1000;
+        assert_eq!(
+            validate_cp_cmd(&biased, &iommu, Some(sid)),
+            Err(HalError::Fault)
+        );
+        biased.iova_bias = 0x1000;
+        assert_eq!(
+            validate_cp_cmd(&biased, &iommu, Some(sid)),
+            Err(HalError::Fault)
+        );
+    }
+
+    #[test]
+    fn relocs_must_cover_the_whole_operand() {
+        let (iommu, sid, iova) = setup();
+        // i32 2x2 = 16 bytes: C may end exactly at the pin end, not 4 past it.
+        let mut cmd = demo_matmul_cmd(sid, iova);
+        cmd.iova_c = iova.0 + 0x1000 - 16;
+        assert_eq!(validate_cp_cmd(&cmd, &iommu, Some(sid)), Ok(11));
+        cmd.iova_c = iova.0 + 0x1000 - 12;
+        assert_eq!(
+            validate_cp_cmd(&cmd, &iommu, Some(sid)),
+            Err(HalError::Fault)
+        );
+
+        // MatMul sizes A by k; elementwise ops size A and B by n, ignoring k.
+        let mut wide = demo_matmul_cmd(sid, iova);
+        wide.k = 1000; // A = 2 x 1000 x 4 bytes > the 4 KiB pin
+        assert_eq!(
+            validate_cp_cmd(&wide, &iommu, Some(sid)),
+            Err(HalError::Fault)
+        );
+        wide.opcode = AccelOp::Add as u32 as u8;
+        assert_eq!(validate_cp_cmd(&wide, &iommu, Some(sid)), Ok(11));
+
+        // F16 halves the element size: 2 x 2 x 2 bytes = 8 bytes for C.
+        let mut half = demo_matmul_cmd(sid, iova);
+        half.dtype = DType::F16 as u8;
+        half.iova_c = iova.0 + 0x1000 - 8;
+        assert_eq!(validate_cp_cmd(&half, &iommu, Some(sid)), Ok(11));
+        half.dtype = DType::I32 as u8;
+        assert_eq!(
+            validate_cp_cmd(&half, &iommu, Some(sid)),
+            Err(HalError::Fault)
+        );
+
+        // Zero-sized dims still check one element at each reloc.
+        let mut empty = demo_matmul_cmd(sid, iova);
+        empty.m = 0;
+        empty.iova_c = iova.0 + 0x1000 - 4;
+        assert_eq!(validate_cp_cmd(&empty, &iommu, Some(sid)), Ok(11));
+        empty.iova_c = iova.0 + 0x1000;
+        assert_eq!(
+            validate_cp_cmd(&empty, &iommu, Some(sid)),
+            Err(HalError::Fault)
+        );
+    }
+
+    #[test]
+    fn short_stream_is_refused_before_any_snapshot() {
+        let (iommu, sid, iova) = setup();
+        let bytes = demo_matmul_cmd(sid, iova).to_le_bytes();
+        for mode in [
+            FirewallMode::CopyThenValidate,
+            FirewallMode::ValidateInPlace,
+        ] {
+            let mut fw = SoftCmdFirewall::new();
+            fw.mode = mode;
+            let mut short = SliceCmdStream {
+                bytes: &bytes[..CP_CMD_SIZE - 1],
+            };
+            assert_eq!(
+                fw.ingest(&mut short, &iommu, Some(sid)),
+                Err(HalError::BadArg)
+            );
+            assert!(fw.last_image().is_none());
+            assert_eq!(fw.last_sim, FirewallSim::default());
+        }
+        // A longer client image admits; only the first CP_CMD_SIZE bytes count.
+        let mut long = [0u8; CP_CMD_SIZE + 8];
+        long[..CP_CMD_SIZE].copy_from_slice(&bytes);
+        let mut fw = SoftCmdFirewall::new();
+        let got = fw
+            .ingest(&mut SliceCmdStream { bytes: &long }, &iommu, Some(sid))
+            .unwrap();
+        assert_eq!(got, demo_matmul_cmd(sid, iova));
+        assert_eq!(fw.last_image(), Some(&bytes));
+        assert_eq!(
+            fw.last_sim,
+            FirewallSim {
+                copy_steps: 1,
+                validate_steps: 11
+            }
+        );
+    }
+
+    #[test]
+    fn in_place_mode_keeps_no_arena_copy() {
+        let (iommu, sid, iova) = setup();
+        let bytes = demo_matmul_cmd(sid, iova).to_le_bytes();
+        let mut fw = SoftCmdFirewall::new();
+        fw.mode = FirewallMode::ValidateInPlace;
+        fw.ingest(&mut SliceCmdStream { bytes: &bytes }, &iommu, Some(sid))
+            .unwrap();
+        assert!(fw.last_image().is_none());
+        assert_eq!(fw.last_sim.copy_steps, 0);
+        assert!(!fw.last_sim.noted());
+    }
+
+    #[test]
+    fn arena_slots_rotate_and_keep_the_newest_snapshot() {
+        let (iommu, sid, iova) = setup();
+        let mut fw = SoftCmdFirewall::default();
+        assert!(fw.last_image().is_none());
+        for fence in 1..=(FIREWALL_SLOTS as u64 + 1) {
+            let mut cmd = demo_matmul_cmd(sid, iova);
+            cmd.fence_id = fence;
+            fw.admit_packed(cmd, &iommu, Some(sid)).unwrap();
+            let img = fw.last_image().copied().unwrap();
+            assert_eq!(CpCmd::from_le_bytes(img).unwrap().fence_id, fence);
+        }
+    }
+
+    #[test]
+    fn job_template_maps_packet_fields() {
+        let (_, sid, iova) = setup();
+        let mut cmd = demo_matmul_cmd(sid, iova);
+        cmd.k = 5;
+        cmd.n = 3;
+        cmd.fence_id = 42;
+        cmd.flags = CP_FLAG_SET_SID | CP_FLAG_HAS_BIAS;
+        let job = job_template_from_cmd(&cmd).unwrap();
+        assert_eq!(job.op, AccelOp::MatMul);
+        assert_eq!((job.m, job.n, job.k), (2, 3, 5));
+        assert_eq!((job.a_stride, job.b_stride, job.c_stride), (5, 3, 3));
+        assert_eq!(job.flags, (CP_FLAG_SET_SID | CP_FLAG_HAS_BIAS) as u32);
+        assert_eq!(job.fence_id, 42);
+        assert_eq!(job.place.tile, Some(2));
+        assert_eq!(job.place.chiplet, ChipletId(0));
+        assert_eq!(job.phase, Phase::Compute);
+        assert_eq!(job.a, PhysAddr(0));
+
+        // Elementwise A stride is n; tile 0 means no tile; chiplet 255 fits.
+        cmd.opcode = AccelOp::Mul as u32 as u8;
+        cmd.tile = 0;
+        cmd.chiplet = 255;
+        let job = job_template_from_cmd(&cmd).unwrap();
+        assert_eq!(job.a_stride, 3);
+        assert_eq!(job.place.tile, None);
+        assert_eq!(job.place.chiplet, ChipletId(255));
+
+        cmd.chiplet = 256;
+        assert_eq!(job_template_from_cmd(&cmd).unwrap_err(), HalError::Fault);
+        cmd.chiplet = 0;
+        cmd.phase = 3;
+        assert_eq!(job_template_from_cmd(&cmd).unwrap_err(), HalError::Fault);
+        cmd.phase = Phase::Barrier as u8;
+        cmd.space = 6;
+        assert_eq!(job_template_from_cmd(&cmd).unwrap_err(), HalError::Fault);
+    }
 }
