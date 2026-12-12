@@ -178,6 +178,8 @@ pub struct ImageReservation {
 }
 
 impl ImageReservation {
+    /// The loader first records this exact span with its private root, then
+    /// copies the image. Keep the bitmap claim; ownership survives in that record.
     pub fn commit(mut self) {
         let _ = self.claim.take();
     }

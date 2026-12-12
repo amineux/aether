@@ -2239,7 +2239,7 @@ pub fn prove_aspace(init_root: u64, _probe: Option<u64>) -> bool {
     ok
 }
 
-// Initial tables plus committed mmap frames; no active-root removal/reuse API.
+// Initial tables/image spans plus mmap/COW frames; no active-root removal/reuse API.
 static PRIVATE_FRAMES: crate::sync::SpinLock<crate::root_tables::RootTables<8, 32>> =
     crate::sync::SpinLock::new(crate::root_tables::RootTables::new());
 
@@ -2254,23 +2254,52 @@ pub fn prove_initial_table_ownership(init: u64, probe: Option<u64>) -> bool {
             .frames(root)
             .is_some_and(|frames| frames.len() == N && !frames.contains(&kernel_cr3()))
     };
-    let ok = tracked(init) && probe.is_none_or(tracked) && records.frames(kernel_cr3()).is_none();
+    #[cfg(target_arch = "x86_64")]
+    let image = (aether_core::USER_IMAGE_BASE, aether_core::USER_IMAGE_END);
+    #[cfg(target_arch = "riscv64")]
+    let image = (
+        aether_core::USER_RV_IMAGE_BASE,
+        aether_core::USER_RV_IMAGE_END,
+    );
+    #[cfg(target_arch = "aarch64")]
+    let image = (
+        aether_core::USER_AA_IMAGE_BASE,
+        aether_core::USER_AA_IMAGE_END,
+    );
+    #[cfg(target_arch = "x86_64")]
+    let probe_image = probe.is_none_or(|root| {
+        records.image(root) == Some((aether_core::USER_PROBE_BASE, aether_core::USER_PROBE_END))
+    });
+    #[cfg(not(target_arch = "x86_64"))]
+    let probe_image = probe.is_none();
+    let ok = tracked(init)
+        && probe.is_none_or(tracked)
+        && records.frames(kernel_cr3()).is_none()
+        && records.image(init) == Some(image)
+        && probe_image;
     if ok {
         write_str("[mm] initial private page-table ownership recorded\r\n");
+        write_str("[mm] boot image reservation ownership recorded\r\n");
     }
     ok
 }
 
 /// Construct a private root before publication. Every newly allocated table
 /// is reclaimed on allocation/build failure; borrowed kernel/image/trampoline
-/// frames are never owned by the rollback helper. PCID registration is last.
+/// frames are never owned by the rollback helper. The loader holds an exclusive
+/// reservation for user_lo..user_hi until copy/commit; retain that span atomically
+/// with these tables before returning the root. PCID registration is last.
 pub fn clone_user_aspace(user_lo: u64, user_hi: u64, unmap: &[u64]) -> Option<u64> {
     let root = clone_user_aspace_with(
         user_lo,
         user_hi,
         unmap,
         alloc_zeroed_page,
-        |root, frames| PRIVATE_FRAMES.lock().record(root, frames),
+        |root, frames| {
+            PRIVATE_FRAMES
+                .lock()
+                .record_image(root, frames, (user_lo, user_hi))
+        },
     )?;
     #[cfg(target_arch = "x86_64")]
     let _ = register_pcid(root);
@@ -2369,7 +2398,7 @@ pub fn aspace_rollback_selfcheck() -> bool {
     // before PCID registration or publication; all private frames must return.
     let mut full = crate::root_tables::RootTables::<0, 4>::new();
     let refused = clone_user_aspace_with(lo, hi, &[], alloc_zeroed_page, |root, frames| {
-        full.record(root, frames)
+        full.record_image(root, frames, (lo, hi))
     });
     ok &= refused.is_none() && frame::used() == baseline;
     crate::arch::irq::restore(ie);

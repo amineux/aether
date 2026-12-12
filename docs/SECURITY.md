@@ -593,7 +593,7 @@ returns every new private frame, in reverse order, before publication.
 
 Copied kernel/image/trampoline pointers are borrowed and are never inferred as
 owned tables. The record has no removal or root-reuse API. It is deliberately
-incomplete: image reservations, shared-template lifetime, shared capabilities,
+incomplete: shared-template lifetime, shared capabilities,
 DMA pins and TLB/PCID lifetime still need ownership and quiescence protocols
 before last-root teardown can be implemented. No active address space is freed.
 Host tests exercise the exact registry/build path; all seven boot gates require
@@ -635,6 +635,26 @@ Host tests exercise the actual journal and ledger for two-root atomicity and fre
 ordering. No unsafe code is added.
 
 This is the existing x86 boot-template subset, not general fork or COW on all
-three ISAs. Shared-template reference lifetime, image reservations, capabilities,
+three ISAs. Shared-template reference lifetime, capabilities,
 DMA and TLB/PCID quiescence still need protocols before last-root teardown; no
 active root or committed private frame is reclaimed.
+
+### Retained boot-image ownership
+
+The loader holds its exclusive allocator reservation while constructing the
+private root. The exact aligned image span (up to 2 MiB) and initial private
+tables enter one root record before PCID registration, image copy or root return.
+A metadata refusal leaves the ledger unchanged, returns new tables through the
+existing constructor rollback and drops the image guard without copying bytes.
+Successful copy commits the bitmap claim while the span remains queryable in
+the root record; 512 image pages do not consume the 32-entry private-frame bound.
+
+Image spans cannot overlap one another or any recorded private table/data frame.
+Later initial-table, mmap and COW transfers also reject aliases into any image
+span, including another root's image; adjacent spans are permitted. All seven
+QEMU gates require the native proof of exact init/probe image-span ownership.
+Host tests cover malformed/overlapping spans, capacity refusal, later aliases
+and actual allocator/build/record/copy ordering. This tracks exclusive boot
+reservations only, not shared image references or runtime unload. The ledger
+still has no removal API; capabilities, DMA, shared COW-template lifetime and
+TLB/PCID quiescence must be settled before any last-root reclamation.

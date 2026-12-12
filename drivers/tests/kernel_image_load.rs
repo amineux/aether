@@ -12,9 +12,13 @@ mod sync {
         }
     }
 }
+#[path = "../../kernel/src/aspace_alloc.rs"]
+mod aspace_alloc;
 #[allow(dead_code)]
 #[path = "../../kernel/src/mm/frame.rs"]
 mod frame;
+#[path = "../../kernel/src/root_tables.rs"]
+mod root_tables;
 use image_load::{finish_load, Reservation};
 use std::cell::{Cell, RefCell};
 
@@ -97,16 +101,44 @@ fn real_allocator_reservation_rolls_back_refusal_and_commits_after_copy() {
         let _held = frame::reserve_image_window(LO, HI).unwrap();
     }
     assert_eq!(frame::used(), baseline);
+    // Refuse metadata after real private-table allocation/build. Both the
+    // tables and image guard must return, without copy or an ownership prefix.
+    let mut full = root_tables::RootTables::<0, 2>::new();
+    let held = frame::reserve_image_window(LO, HI).unwrap();
+    let refused = finish_load(
+        held,
+        || {
+            aspace_alloc::build_private::<2>(
+                || frame::alloc().map(|p| p.0),
+                |pa| frame::free(aether_core::types::PhysAddr(pa)),
+                |tables| Some(tables[0]),
+                |root, tables| full.record_image(root, tables, (LO, HI)),
+            )
+        },
+        || panic!("metadata refusal copied image"),
+        frame::ImageReservation::commit,
+    );
+    assert_eq!(refused, None);
+    assert_eq!(frame::used(), baseline);
+    assert_eq!(sentinel.get(), [0xA5; 4]);
+    let records = RefCell::new(root_tables::RootTables::<1, 2>::new());
     let events = RefCell::new(Vec::new());
     let held = frame::reserve_image_window(LO, HI).unwrap();
     let root = finish_load(
         held,
         || {
             events.borrow_mut().push("prepare");
-            frame::alloc().map(|p| p.0)
+            let root = frame::alloc().unwrap().0;
+            assert!(records.borrow_mut().record_image(root, &[root], (LO, HI)));
+            Some(root)
         },
         || {
             events.borrow_mut().push("copy");
+            let r = records.borrow();
+            // The span is queryable before copying any image byte.
+            let root = HI;
+            assert_eq!(r.image(root), Some((LO, HI)));
+            assert_eq!(r.frames(root), Some(&[root][..]));
             sentinel.set([0x5A; 4]);
         },
         |held| {
@@ -117,7 +149,8 @@ fn real_allocator_reservation_rolls_back_refusal_and_commits_after_copy() {
     .unwrap();
     assert_eq!(*events.borrow(), ["prepare", "copy", "commit"]);
     assert_eq!(sentinel.get(), [0x5A; 4]);
-    assert!(root >= HI);
+    assert_eq!(root, HI);
+    assert_eq!(records.borrow().image(root), Some((LO, HI)));
     assert_eq!(frame::used(), baseline + 513);
     assert!(frame::reserve_image_window(LO, HI).is_none());
     assert!(frame::reserve_image_window(HI, 0x402000).is_none());

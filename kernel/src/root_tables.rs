@@ -1,5 +1,5 @@
-//! Private frame ownership: initial tables, anonymous mappings and COW copies.
-//! This is not a complete aspace ledger: image reservations, borrowed tables,
+//! Private frame ownership: initial tables, image spans, mmap and COW copies.
+//! This is not a complete aspace ledger: borrowed tables,
 //! shared COW template references, capabilities and DMA have separate lifetimes.
 //! No removal/root-reuse API exists until those lifetimes are accounted for.
 
@@ -8,6 +8,7 @@ struct Entry<const F: usize> {
     root: u64,
     frames: [u64; F],
     len: usize,
+    image: Option<(u64, u64)>,
 }
 
 #[derive(Clone)]
@@ -22,6 +23,7 @@ impl<const R: usize, const F: usize> RootTables<R, F> {
                 root: 0,
                 frames: [0; F],
                 len: 0,
+                image: None,
             }; R],
         }
     }
@@ -43,7 +45,10 @@ impl<const R: usize, const F: usize> RootTables<R, F> {
             if pa == 0
                 || pa & 0xFFF != 0
                 || frames[..i].contains(&pa)
-                || self.entries.iter().any(|e| e.frames[..e.len].contains(&pa))
+                || self.entries.iter().any(|e| {
+                    e.frames[..e.len].contains(&pa)
+                        || e.image.is_some_and(|(lo, hi)| lo <= pa && pa < hi)
+                })
             {
                 return false;
             }
@@ -55,6 +60,47 @@ impl<const R: usize, const F: usize> RootTables<R, F> {
         entry.len = frames.len();
         entry.root = root;
         true
+    }
+
+    /// Retain an exclusively reserved boot-image span with the initial tables.
+    /// The caller holds its allocator reservation until the infallible copy and
+    /// commit finish. Preflight every alias before publishing either record;
+    /// refusal leaves reservation/table rollback to the caller.
+    pub fn record_image(&mut self, root: u64, frames: &[u64], image: (u64, u64)) -> bool {
+        let (lo, hi) = image;
+        let Some(bytes) = hi.checked_sub(lo) else {
+            return false;
+        };
+        if lo == 0
+            || lo & 0xFFF != 0
+            || hi & 0xFFF != 0
+            || bytes == 0
+            || bytes > 2 * 1024 * 1024
+            || frames.iter().any(|&pa| lo <= pa && pa < hi)
+            || self.entries.iter().any(|e| {
+                e.frames[..e.len].iter().any(|&pa| lo <= pa && pa < hi)
+                    || e.image.is_some_and(|(start, end)| lo < end && start < hi)
+            })
+        {
+            return false;
+        }
+        if !self.record(root, frames) {
+            return false;
+        }
+        // record succeeded, so this entry exists; no fallible operation follows.
+        self.entries
+            .iter_mut()
+            .find(|e| e.root == root)
+            .unwrap()
+            .image = Some(image);
+        true
+    }
+
+    pub fn image(&self, root: u64) -> Option<(u64, u64)> {
+        self.entries
+            .iter()
+            .find(|e| e.root != 0 && e.root == root)?
+            .image
     }
 
     /// Append a whole anonymous transaction before its undo journal is dropped.
@@ -76,7 +122,10 @@ impl<const R: usize, const F: usize> RootTables<R, F> {
             if pa == 0
                 || pa & 0xFFF != 0
                 || frames[..i].contains(&pa)
-                || self.entries.iter().any(|e| e.frames[..e.len].contains(&pa))
+                || self.entries.iter().any(|e| {
+                    e.frames[..e.len].contains(&pa)
+                        || e.image.is_some_and(|(lo, hi)| lo <= pa && pa < hi)
+                })
             {
                 return false;
             }
