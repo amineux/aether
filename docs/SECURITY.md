@@ -593,7 +593,7 @@ returns every new private frame, in reverse order, before publication.
 
 Copied kernel/image/trampoline pointers are borrowed and are never inferred as
 owned tables. The record has no removal or root-reuse API. It is deliberately
-incomplete: shared-template lifetime, shared capabilities,
+incomplete: shared capabilities,
 DMA pins and TLB/PCID lifetime still need ownership and quiescence protocols
 before last-root teardown can be implemented. No active address space is freed.
 Host tests exercise the exact registry/build path; all seven boot gates require
@@ -635,8 +635,8 @@ Host tests exercise the actual journal and ledger for two-root atomicity and fre
 ordering. No unsafe code is added.
 
 This is the existing x86 boot-template subset, not general fork or COW on all
-three ISAs. Shared-template reference lifetime, capabilities,
-DMA and TLB/PCID quiescence still need protocols before last-root teardown; no
+three ISAs. Shared-resource retirement, capabilities, DMA and TLB/PCID
+quiescence still need protocols before last-root teardown; no
 active root or committed private frame is reclaimed.
 
 ### Retained boot-image ownership
@@ -656,5 +656,31 @@ QEMU gates require the native proof of exact init/probe image-span ownership.
 Host tests cover malformed/overlapping spans, capacity refusal, later aliases
 and actual allocator/build/record/copy ordering. This tracks exclusive boot
 reservations only, not shared image references or runtime unload. The ledger
-still has no removal API; capabilities, DMA, shared COW-template lifetime and
+still has no removal API; capabilities, DMA, shared COW-template retirement and
 TLB/PCID quiescence must be settled before any last-root reclamation.
+
+### Shared COW-template root references
+
+The x86 boot-COW ledger now owns the single shared template separately from
+root-private frames and records the exact referencing roots. Setup accepts its
+private mapping tables, shared owner and one/two root references in one metadata
+transaction. Refusal leaves all live records unchanged so the existing page
+journal can undo both mappings before freeing the uncommitted template/tables.
+
+A private-copy fault requires that root's template reference and a matching
+read-only PTE. After PTE replacement/invalidation, one metadata commit owns the
+new data frame and detaches only the faulting root. Capacity/alias/stale-root or
+wrong-template refusal retains the reference and journal rollback restores the
+read-only leaf. Repeated detach cannot append another frame or underflow a
+count: counts derive from root membership, not an independently updated counter.
+SYS_CLONE threads sharing a root do not add address-space references.
+
+Template frames cannot become initial/private/mmap/COW-copy frames or fall
+inside an image span, even after every root has copied away. The global owner
+retains the allocation with zero references; no free, root removal, reattachment
+or reuse API is added. Native setup/copy refusal snapshots include reference
+state. All five x86 boot gates require exact initial references and post-copy
+detachment while the sibling remains read-only. Host regressions exercise the
+actual ledger and journal together. This remains one boot template, not general
+fork, shared-image lifetime or all-ISA COW. Capability/DMA retirement and hardware
+quiescence are still required before last-root/shared-page reclamation.
