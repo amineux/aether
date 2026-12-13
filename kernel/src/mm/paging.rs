@@ -748,7 +748,7 @@ fn map_anon_4k(root: u64, va: u64, phys: u64, tx: &mut PageTransaction) -> bool 
 fn install_cow_transaction(
     init: u64,
     probe: Option<u64>,
-    record: impl FnOnce(Option<u64>, Option<u64>) -> bool,
+    record: impl FnOnce(u64, Option<u64>, Option<u64>) -> bool,
 ) -> Option<u64> {
     let ie = crate::arch::irq::save_disable();
     let registered = {
@@ -771,7 +771,7 @@ fn install_cow_transaction(
         } else {
             None
         };
-        if !tx.commit(|_| record(init_table, probe_table)) {
+        if !tx.commit(|_| record(pa, init_table, probe_table)) {
             return None;
         }
         Some(pa)
@@ -797,10 +797,11 @@ fn install_cow_transaction(
 #[cfg(target_arch = "x86_64")]
 pub fn install_shared_cow(init: u64, probe: Option<u64>) -> bool {
     let ie = crate::arch::irq::save_disable();
-    let pa = install_cow_transaction(init, probe, |init_table, probe_table| {
+    let pa = install_cow_transaction(init, probe, |template, init_table, probe_table| {
         let first = [init_table.unwrap_or(0)];
         let second = [probe_table.unwrap_or(0)];
-        PRIVATE_FRAMES.lock().append_pair(
+        PRIVATE_FRAMES.lock().record_cow(
+            template,
             (init, &first[..usize::from(init_table.is_some())]),
             probe.map(|p| (p, &second[..usize::from(probe_table.is_some())])),
         )
@@ -810,10 +811,22 @@ pub fn install_shared_cow(init: u64, probe: Option<u64>) -> bool {
         crate::arch::irq::restore(ie);
         return false;
     };
+    let tracked = {
+        let records = PRIVATE_FRAMES.lock();
+        records.template_frame() == Some(pa)
+            && records.template_for(init) == Some(pa)
+            && probe.is_none_or(|p| records.template_for(p) == Some(pa))
+            && records.template_refs() == 1 + usize::from(probe.is_some())
+    };
+    if !tracked {
+        crate::arch::irq::restore(ie);
+        return false;
+    }
     COW_TEMPLATE.store(pa, Ordering::Release);
     COW_PROBE_CR3.store(probe.unwrap_or(0), Ordering::Release);
     crate::arch::irq::restore(ie);
     write_str("[mm] cow private page-table ownership recorded\r\n");
+    write_str("[mm] cow template root references recorded\r\n");
     write_str("[mm] cow shared va=");
     write_hex(USER_COW_BASE);
     write_str(" pa=");
@@ -834,6 +847,10 @@ pub fn cow_setup_rollback_selfcheck(init: u64, probe: Option<u64>) -> bool {
             (
                 records.frames(init).map(|f| f.len()),
                 probe.and_then(|p| records.frames(p).map(|f| f.len())),
+                records.template_frame(),
+                records.template_for(init),
+                probe.and_then(|p| records.template_for(p)),
+                records.template_refs(),
             )
         };
         (
@@ -849,7 +866,7 @@ pub fn cow_setup_rollback_selfcheck(init: u64, probe: Option<u64>) -> bool {
     };
     let before = snapshot();
     let mut attempted = false;
-    let result = install_cow_transaction(init, probe, |a, b| {
+    let result = install_cow_transaction(init, probe, |_, a, b| {
         attempted = a.is_some() && (probe.is_none() || b.is_some());
         false
     });
@@ -879,10 +896,11 @@ pub fn handle_user_cow(cr2: u64, err: u64) -> bool {
 fn copy_cow_transaction(
     root: u64,
     va: u64,
-    record: impl FnOnce(&[u64]) -> bool,
+    record: impl FnOnce(u64, &[u64]) -> bool,
 ) -> Option<(u64, u64)> {
     let ie = crate::arch::irq::save_disable();
-    if va & !0xFFF != USER_COW_BASE || PRIVATE_FRAMES.lock().frames(root).is_none() {
+    let template = PRIVATE_FRAMES.lock().template_for(root);
+    if va & !0xFFF != USER_COW_BASE || template.is_none() {
         crate::arch::irq::restore(ie);
         return None;
     }
@@ -895,6 +913,7 @@ fn copy_cow_transaction(
             || pte & US == 0
             || pte & RW != 0
             || old == 0
+            || Some(old) != template
             || old != COW_TEMPLATE.load(Ordering::Acquire)
         {
             return None;
@@ -911,7 +930,7 @@ fn copy_cow_transaction(
             return None;
         }
         invalidate_aspace(root);
-        if !tx.commit(record) {
+        if !tx.commit(|frames| record(old, frames)) {
             return None;
         }
         Some((old, new))
@@ -925,8 +944,8 @@ fn copy_cow_transaction(
 
 #[cfg(target_arch = "x86_64")]
 fn handle_cow_fault(root: u64, va: u64) -> bool {
-    let result = copy_cow_transaction(root, va, |frames| {
-        PRIVATE_FRAMES.lock().append(root, frames)
+    let result = copy_cow_transaction(root, va, |template, frames| {
+        PRIVATE_FRAMES.lock().break_cow(root, template, frames)
     });
     let Some((old, new)) = result else {
         return false;
@@ -947,15 +966,24 @@ fn handle_cow_fault(root: u64, va: u64) -> bool {
 pub fn cow_copy_rollback_selfcheck(root: u64) -> bool {
     let ie = crate::arch::irq::save_disable();
     let snapshot = || {
+        let ownership = {
+            let records = PRIVATE_FRAMES.lock();
+            (
+                records.frames(root).map(|f| f.len()),
+                records.template_for(root),
+                records.template_frame(),
+                records.template_refs(),
+            )
+        };
         (
             cow_pte_pa(root, USER_COW_BASE).map(read64),
             frame::used(),
-            PRIVATE_FRAMES.lock().frames(root).map(|f| f.len()),
+            ownership,
         )
     };
     let before = snapshot();
     let mut attempted = false;
-    let result = copy_cow_transaction(root, USER_COW_BASE, |frames| {
+    let result = copy_cow_transaction(root, USER_COW_BASE, |_, frames| {
         attempted = frames.len() == 1;
         false
     });
@@ -988,7 +1016,15 @@ fn prove_cow(broken_root: u64, old: u64, new: u64) -> bool {
         unsafe { core::ptr::read_volatile(phys_va(new) as *const u64) } == COW_TEMPLATE_WORD;
     let k = kernel_cr3();
     let k_ok = !user_mapped(k, USER_COW_BASE);
-    if init_ok && probe_ok && word_ok && k_ok {
+    let references_ok = {
+        let records = PRIVATE_FRAMES.lock();
+        records.template_frame() == Some(template)
+            && records.template_for(broken_root).is_none()
+            && (probe == 0 || records.template_for(probe) == Some(template))
+            && records.template_refs() == usize::from(probe != 0)
+    };
+    if init_ok && probe_ok && word_ok && k_ok && references_ok {
+        write_str("[mm] cow template reference detached after private copy\r\n");
         println!("[mm] cow ok (init private; probe still template; not fork / mmap)");
         true
     } else {

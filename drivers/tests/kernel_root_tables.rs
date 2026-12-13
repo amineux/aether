@@ -258,7 +258,7 @@ fn refused_shared_setup_restores_both_roots_before_freeing_template_and_tables()
     }
     assert!(tx.write(0x1010, 0x3007, |_| 0, |_, _| {}));
     assert!(tx.write(0x8010, 0x4007, |_| 0, |_, _| {}));
-    assert!(!tx.commit(|_| r.append_pair((0x1000, &[0x3000]), Some((0x8000, &[0x4000])))));
+    assert!(!tx.commit(|_| r.record_cow(0x7000, (0x1000, &[0x3000]), Some((0x8000, &[0x4000])))));
     let events = RefCell::new(Vec::new());
     tx.rollback(
         |slot, _| events.borrow_mut().push(("restore", slot)),
@@ -280,6 +280,8 @@ fn refused_shared_setup_restores_both_roots_before_freeing_template_and_tables()
             ("free", 0x7000)
         ]
     );
+    assert_eq!(r.template_frame(), None);
+    assert_eq!(r.template_refs(), 0);
     assert_eq!(r.frames(0x1000), Some(&[0x1000][..]));
     assert_eq!(r.frames(0x8000), Some(&[0x8000, 0x9000][..]));
 }
@@ -288,11 +290,12 @@ fn refused_shared_setup_restores_both_roots_before_freeing_template_and_tables()
 fn refused_private_copy_restores_readonly_leaf_without_freeing_shared_template() {
     let mut r = RootTables::<1, 1>::new();
     assert!(r.record(0x1000, &[0x1000]));
+    assert!(r.record_cow(0x7000, (0x1000, &[]), None));
     let mut tx = page_transaction::PageTransaction::new();
     assert_eq!(tx.allocate(|| Some(0x3000)), Some(0x3000));
     let leaf = std::cell::Cell::new(0x7005);
     assert!(tx.write(0x2000, 0x3007, |_| leaf.get(), |_, v| leaf.set(v)));
-    assert!(!tx.commit(|frames| r.append(0x1000, frames)));
+    assert!(!tx.commit(|frames| r.break_cow(0x1000, 0x7000, frames)));
     let mut freed = Vec::new();
     tx.rollback(
         |_, old| leaf.set(old),
@@ -300,6 +303,8 @@ fn refused_private_copy_restores_readonly_leaf_without_freeing_shared_template()
         |pa| freed.push(pa),
     );
     assert_eq!(freed, [0x3000]);
+    assert_eq!(r.template_for(0x1000), Some(0x7000));
+    assert_eq!(r.template_refs(), 1);
     assert_eq!(r.frames(0x1000), Some(&[0x1000][..]));
 }
 
@@ -375,4 +380,110 @@ fn refused_image_metadata_preserves_capacity_and_two_root_cow_atomicity() {
     assert_eq!(r.image(0x8000), Some((0x50_0000, 0x60_0000)));
     assert_eq!(r.image(0xA000), None);
     assert!(r.append_pair((0x1000, &[0x3000]), Some((0x8000, &[0x9000]))));
+}
+
+#[test]
+fn cow_root_references_detach_once_and_zero_references_do_not_release_template() {
+    let mut r = RootTables::<3, 4>::new();
+    assert!(r.record_image(0x1000, &[0x1000], (0x20_0000, 0x40_0000)));
+    assert!(r.record(0x8000, &[0x8000]));
+    assert!(r.record_cow(0x7000, (0x1000, &[0x2000]), Some((0x8000, &[0x9000]))));
+    assert_eq!(r.template_frame(), Some(0x7000));
+    for _ in 0..4 {
+        assert_eq!(r.template_for(0x1000), Some(0x7000));
+        assert_eq!(r.template_refs(), 2); // Reading/shared-root threads add no reference.
+    }
+    assert_eq!(r.template_for(0xA000), None);
+    assert!(r.break_cow(0x1000, 0x7000, &[0x3000]));
+    assert_eq!(r.template_for(0x1000), None);
+    assert_eq!(r.template_for(0x8000), Some(0x7000));
+    assert_eq!(r.template_refs(), 1);
+    assert!(!r.break_cow(0x1000, 0x7000, &[0x4000])); // No double detach/append.
+    assert_eq!(r.frames(0x1000), Some(&[0x1000, 0x2000, 0x3000][..]));
+    assert!(r.break_cow(0x8000, 0x7000, &[0xA000]));
+    assert_eq!(r.template_refs(), 0);
+    assert_eq!(r.template_frame(), Some(0x7000)); // Global owner remains.
+    assert!(!r.append(0x1000, &[0x7000]));
+    assert!(!r.record(0x7000, &[0x7000]));
+    assert!(!r.record_image(0xB000, &[0xB000], (0x7000, 0x8000)));
+    assert!(!r.record_cow(0x6000, (0x1000, &[]), None)); // No template reuse.
+    assert_eq!(r.image(0x1000), Some((0x20_0000, 0x40_0000)));
+}
+
+#[test]
+fn cow_setup_refusals_preserve_all_tables_images_and_reference_capacity() {
+    let mut r = RootTables::<2, 2>::new();
+    assert!(r.record_image(0x1000, &[0x1000], (0x20_0000, 0x40_0000)));
+    assert!(r.record(0x8000, &[0x8000, 0x9000]));
+    for template in [0, 0x7001, 0x1000, 0x9000, 0x20_0000, 0x3F_F000, 0x3000] {
+        assert!(!r.record_cow(template, (0x1000, &[0x3000]), Some((0x8000, &[]))));
+        assert_eq!(r.template_frame(), None);
+        assert_eq!(r.template_refs(), 0);
+        assert_eq!(r.frames(0x1000), Some(&[0x1000][..]));
+    }
+    for (root, frames) in [
+        (0x8000, vec![0xB000]),
+        (0xA000, vec![]),
+        (0, vec![]),
+        (0x1000, vec![]),
+    ] {
+        assert!(!r.record_cow(0x7000, (0x1000, &[0x3000]), Some((root, &frames))));
+        assert_eq!(r.template_frame(), None);
+        assert_eq!(r.template_for(0x1000), None);
+        assert_eq!(r.frames(0x1000), Some(&[0x1000][..]));
+        assert_eq!(r.frames(0x8000), Some(&[0x8000, 0x9000][..]));
+    }
+    assert!(!r.record_cow(0x7000, (0xA000, &[]), None));
+    assert!(r.record_cow(0x7000, (0x1000, &[0x3000]), Some((0x8000, &[]))));
+    assert_eq!(r.template_refs(), 2);
+    assert_eq!(r.image(0x1000), Some((0x20_0000, 0x40_0000)));
+}
+
+#[test]
+fn refused_cow_copies_preserve_reference_and_private_records() {
+    let mut r = RootTables::<2, 4>::new();
+    assert!(r.record(0x1000, &[0x1000]));
+    assert!(r.record(0x8000, &[0x8000]));
+    assert!(r.record_cow(0x7000, (0x1000, &[]), Some((0x8000, &[]))));
+    for (root, template, frames) in [
+        (0x1000, 0x6000, vec![0x3000]),
+        (0xA000, 0x7000, vec![0x3000]),
+        (0x1000, 0x7000, vec![]),
+        (0x1000, 0x7000, vec![0x3000, 0x4000]),
+        (0x1000, 0x7000, vec![0x7000]),
+        (0x1000, 0x7000, vec![0x8000]),
+        (0x1000, 0x7000, vec![0x3001]),
+        (0x1000, 0x7000, vec![0]),
+    ] {
+        assert!(!r.break_cow(root, template, &frames));
+        assert_eq!(r.template_refs(), 2);
+        assert_eq!(r.template_for(0x1000), Some(0x7000));
+        assert_eq!(r.template_for(0x8000), Some(0x7000));
+        assert_eq!(r.frames(0x1000), Some(&[0x1000][..]));
+    }
+    assert!(r.break_cow(0x1000, 0x7000, &[0x3000]));
+    assert_eq!(r.template_refs(), 1);
+}
+
+#[test]
+fn journal_commit_transfers_private_copy_and_template_reference_together() {
+    let mut r = RootTables::<1, 2>::new();
+    assert!(r.record(0x1000, &[0x1000]));
+    assert!(r.record_cow(0x7000, (0x1000, &[]), None));
+    let mut tx = page_transaction::PageTransaction::new();
+    assert_eq!(tx.allocate(|| Some(0x3000)), Some(0x3000));
+    let leaf = std::cell::Cell::new(0x7005);
+    assert!(tx.write(0x2000, 0x3007, |_| leaf.get(), |_, v| leaf.set(v)));
+    assert_eq!(r.template_refs(), 1); // Until PTE write/invalidation can commit.
+    assert!(tx.commit(|frames| r.break_cow(0x1000, 0x7000, frames)));
+    assert_eq!(r.frames(0x1000), Some(&[0x1000, 0x3000][..]));
+    assert_eq!(r.template_for(0x1000), None);
+    assert_eq!(r.template_refs(), 0);
+    assert_eq!(r.template_frame(), Some(0x7000));
+    tx.rollback(
+        |_, _| panic!("committed copy undone"),
+        || {},
+        |_| panic!("live frame freed"),
+    );
+    assert_eq!(leaf.get(), 0x3007);
 }
