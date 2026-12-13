@@ -967,4 +967,129 @@ mod tests {
         assert!(r.too_many_refused, "> MAX_BANKS → ArenaError::UnknownBank");
         assert!(r.all_ok());
     }
+
+    #[test]
+    fn alloc_rounds_size_and_records_request_fields() {
+        let mut a = mk();
+        let ar = a
+            .alloc(ArenaRequest::tensor(4097, Some(BankId(0))).in_space(MemorySpace::DeviceHbm))
+            .unwrap();
+        assert_eq!(ar.size, 2 * PAGE_4K, "size rounds up to the 4 KiB floor");
+        assert_eq!(ar.space, MemorySpace::DeviceHbm);
+        assert_eq!(ar.owner_tile, None);
+        // Uncolored request: no owner tenant, unassigned paint on the real bank.
+        assert_eq!(ar.owner_tenant, None);
+        assert_eq!(ar.color, BankColor::unassigned(BankId(0)));
+        assert_eq!(a.free_bytes(BankId(0)), 8 * 1024 * 1024 - 2 * PAGE_4K);
+
+        // A 2 MiB alignment without `huge` aligns the base but is not huge.
+        let mut req = ArenaRequest::tensor(PAGE_4K, Some(BankId(0)));
+        req.align = PAGE_2M;
+        req.pinned = false;
+        req.dma = false;
+        let b = a.alloc(req).unwrap();
+        assert!(b.base.is_aligned(PAGE_2M));
+        assert_eq!(b.size, PAGE_2M, "size rounds up to the effective alignment");
+        assert!(!b.huge && !b.pinned && !b.dma);
+    }
+
+    #[test]
+    fn color_follows_the_bank_actually_used() {
+        let mut a = mk();
+        // Exhaust bank 0 so a bank-0 preference falls back to bank 1.
+        a.alloc(ArenaRequest::tensor(8 * 1024 * 1024, Some(BankId(0))))
+            .unwrap();
+        let ar = a
+            .alloc(
+                ArenaRequest::tensor(PAGE_4K, Some(BankId(0)))
+                    .with_color(BankColor::new(TenantId(5), BankId(0))),
+            )
+            .unwrap();
+        assert_eq!(ar.bank, BankId(1));
+        assert_eq!(ar.color, BankColor::new(TenantId(5), BankId(1)));
+        assert_eq!(ar.owner_tenant, Some(5));
+
+        // `for_tenant` without a bank preference paints bank 0 at request time.
+        let req = ArenaRequest::tensor(PAGE_4K, None).for_tenant(TenantId(2));
+        assert_eq!(req.color, Some(BankColor::new(TenantId(2), BankId(0))));
+    }
+
+    #[test]
+    fn unknown_preferred_bank_falls_back_to_a_configured_bank() {
+        let mut a = mk();
+        let ar = a
+            .alloc(ArenaRequest::tensor(PAGE_4K, Some(BankId(7))))
+            .unwrap();
+        assert!(ar.bank == BankId(0) || ar.bank == BankId(1));
+        assert_eq!(a.bank_count(), 2);
+    }
+
+    #[test]
+    fn unknown_and_double_free_ids_are_refused_without_state_change() {
+        let mut a = mk();
+        let x = a
+            .alloc(ArenaRequest::tensor(PAGE_4K, Some(BankId(0))))
+            .unwrap();
+        let before = (a.free_bytes(BankId(0)), a.free_span_count(), a.live_count());
+        assert_eq!(a.free(ArenaId(999)), Err(ArenaError::UnknownArena));
+        assert_eq!(a.get(ArenaId(999)).unwrap_err(), ArenaError::UnknownArena);
+        assert_eq!(
+            a.get_mut(ArenaId(999)).unwrap_err(),
+            ArenaError::UnknownArena
+        );
+        assert_eq!(
+            a.transfer_owner(ArenaId(999), None, 1, 1),
+            Err(ArenaError::UnknownArena)
+        );
+        assert_eq!(
+            (a.free_bytes(BankId(0)), a.free_span_count(), a.live_count()),
+            before
+        );
+        a.free(x.id).unwrap();
+        assert_eq!(a.free(x.id), Err(ArenaError::UnknownArena), "double free");
+        assert_eq!(a.free_bytes(BankId(0)), 8 * 1024 * 1024);
+        // IDs are not reused after free.
+        let y = a
+            .alloc(ArenaRequest::tensor(PAGE_4K, Some(BankId(0))))
+            .unwrap();
+        assert_ne!(y.id, x.id);
+        assert_eq!(y.base, x.base, "first fit reuses the coalesced range");
+    }
+
+    #[test]
+    fn unaligned_bank_base_prefix_coalesces_back_on_free() {
+        // Bank base is 4 KiB-aligned but not 2 MiB-aligned.
+        let base = 0x0100_0000 + PAGE_4K;
+        let mut a = ArenaAllocator::new(&[(BankId(0), PhysAddr(base), 4 * PAGE_2M)]).unwrap();
+        let ar = a
+            .alloc(ArenaRequest::tensor(PAGE_2M, Some(BankId(0))))
+            .unwrap();
+        assert!(ar.huge && ar.base.is_aligned(PAGE_2M));
+        assert_eq!(ar.base.0, 0x0100_0000 + PAGE_2M);
+        // Prefix and suffix remainders are both kept.
+        assert_eq!(a.free_span_count(), 2);
+        assert_eq!(a.free_bytes(BankId(0)), 3 * PAGE_2M);
+        a.free(ar.id).unwrap();
+        assert_eq!(a.free_span_count(), 1, "prefix, arena and suffix coalesce");
+        assert_eq!(a.free_bytes(BankId(0)), 4 * PAGE_2M);
+    }
+
+    #[test]
+    fn oversized_requests_refuse_without_splitting() {
+        let mut a = mk();
+        assert_eq!(
+            a.alloc(ArenaRequest::tensor(u64::MAX, None)),
+            Err(ArenaError::BadSize),
+            "size round-up overflow"
+        );
+        let mut req = ArenaRequest::tensor(PAGE_4K, None);
+        req.align = 1 << 63;
+        assert_eq!(a.alloc(req), Err(ArenaError::NoSpace));
+        assert_eq!(a.free_span_count(), 2);
+        assert_eq!(
+            a.free_bytes(BankId(0)) + a.free_bytes(BankId(1)),
+            16 * 1024 * 1024
+        );
+        assert_eq!(a.live_count(), 0);
+    }
 }
