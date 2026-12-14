@@ -313,4 +313,184 @@ mod tests {
     fn core_demo_still_all_ok() {
         assert!(run_opinject_demo().all_ok());
     }
+
+    fn fill_src(backing: &mut [u8]) {
+        for i in 0..DEMO_WORDS {
+            let off = (i as usize) * 4;
+            backing[off..off + 4].copy_from_slice(&(i as i32 + 1).to_le_bytes());
+        }
+    }
+
+    fn word(bytes: &[u8], off: usize) -> i32 {
+        i32::from_le_bytes(bytes[off..off + 4].try_into().unwrap())
+    }
+
+    #[test]
+    fn inject_errors_split_into_fault_and_badarg() {
+        assert_eq!(map_inject_error(InjectError::NotRunning), HalError::Fault);
+        assert_eq!(map_inject_error(InjectError::Oob), HalError::Fault);
+        assert_eq!(map_inject_error(InjectError::Busy), HalError::Fault);
+        assert_eq!(map_inject_error(InjectError::UnknownSlot), HalError::BadArg);
+        assert_eq!(
+            map_inject_error(InjectError::StaleVersion),
+            HalError::BadArg
+        );
+        assert_eq!(map_inject_error(InjectError::BadArg), HalError::BadArg);
+    }
+
+    #[test]
+    fn pack_call_cmd_bounds_word_count_and_packs_matmul_shape() {
+        let sid = StreamId::accel(ChipletId(1), TileId(3), CP_SSID);
+        assert_eq!(
+            pack_call_cmd(&OpCall::memcpy(1, 0, 0x100, 0x200), sid),
+            Err(HalError::BadArg)
+        );
+        assert_eq!(
+            pack_call_cmd(&OpCall::memcpy(1, u16::MAX as u32 + 1, 0x100, 0x200), sid),
+            Err(HalError::BadArg)
+        );
+        let cmd = pack_call_cmd(&OpCall::saxpy(1, u16::MAX as u32, 3, 0x100, 0x200), sid).unwrap();
+        assert_eq!(cmd.magic, CP_PKT_MAGIC);
+        assert_eq!(cmd.opcode, AccelOp::MatMul as u32 as u8);
+        assert_eq!(cmd.dtype, DType::I32 as u8);
+        assert_eq!(cmd.space, MemorySpace::Host as u8);
+        assert_eq!(cmd.phase, Phase::Compute as u8);
+        assert_eq!((cmd.m, cmd.n, cmd.k), (u16::MAX, 1, 1));
+        assert_eq!(cmd.flags, CP_FLAG_SET_SID);
+        assert_eq!(cmd.stream_id, sid.raw());
+        assert_eq!(cmd.chiplet, 1);
+        assert_eq!(cmd.tile, sid.tile().0);
+        // A = src; B and C both point at dst so the firewall walk stays in-window.
+        assert_eq!((cmd.iova_a, cmd.iova_b, cmd.iova_c), (0x100, 0x200, 0x200));
+        assert_eq!((cmd.iova_bias, cmd.fence_id), (0, 0));
+    }
+
+    #[test]
+    fn wrong_ssid_and_zero_words_refuse_before_dispatch() {
+        let mut backing = [0u8; 32];
+        fill_src(&mut backing);
+        let (mut d, sid, src, dst) = pinned_cp(&mut backing);
+        let mv = d.slot_version(SLOT_MEMCPY).unwrap();
+        let other = StreamId::accel(sid.chiplet(), sid.tile(), CP_SSID.wrapping_add(1));
+        assert_eq!(
+            d.submit_injected(other, &OpCall::memcpy(mv, DEMO_WORDS, src.0, dst.0)),
+            Err(HalError::Fault)
+        );
+        assert_eq!(
+            d.submit_injected(sid, &OpCall::memcpy(mv, 0, src.0, dst.0)),
+            Err(HalError::BadArg)
+        );
+        assert_eq!(d.iommu.submit_sid(), None);
+        assert!(d.last_cmd().is_none());
+        assert_eq!(&d.mem.bytes[16..32], &[0u8; 16]);
+        // Refusals did not consume a sequence number.
+        assert_eq!(
+            d.submit_injected(sid, &OpCall::memcpy(mv, DEMO_WORDS, src.0, dst.0)),
+            Ok(1)
+        );
+        assert_eq!(d.iommu.submit_sid(), None);
+    }
+
+    #[test]
+    fn stale_version_and_kind_mismatch_are_badarg_without_writes() {
+        let mut backing = [0u8; 32];
+        fill_src(&mut backing);
+        let (mut d, sid, src, dst) = pinned_cp(&mut backing);
+        let mv = d.slot_version(SLOT_MEMCPY).unwrap();
+        assert_eq!(
+            d.submit_injected(sid, &OpCall::memcpy(mv + 1, DEMO_WORDS, src.0, dst.0)),
+            Err(HalError::BadArg)
+        );
+        // Memcpy slot addressed with the Saxpy kind is an unknown slot.
+        let mismatched = OpCall::new(
+            SLOT_MEMCPY,
+            aether_core::opinject::InjectKind::Saxpy,
+            mv,
+            DEMO_WORDS,
+            2,
+            src.0,
+            dst.0,
+        );
+        assert_eq!(d.submit_injected(sid, &mismatched), Err(HalError::BadArg));
+        // Firewall admitted the packet shape, but dispatch refused: no publish.
+        assert!(d.last_cmd().is_none());
+        assert_eq!(d.iommu.submit_sid(), None);
+        assert_eq!(&d.mem.bytes[16..32], &[0u8; 16]);
+    }
+
+    #[test]
+    fn stopped_worker_refuses_submit_and_hot_add_as_fault() {
+        let mut backing = [0u8; 32];
+        fill_src(&mut backing);
+        let (mut d, sid, src, dst) = pinned_cp(&mut backing);
+        let mv = d.slot_version(SLOT_MEMCPY).unwrap();
+        d.opinject.stop();
+        assert!(!d.opinject_running());
+        assert_eq!(
+            d.submit_injected(sid, &OpCall::memcpy(mv, DEMO_WORDS, src.0, dst.0)),
+            Err(HalError::Fault)
+        );
+        assert_eq!(d.hot_add_scale(), Err(HalError::Fault));
+        assert_eq!(d.slot_version(SLOT_SCALE), None);
+        assert_eq!(d.iommu.submit_sid(), None);
+        assert_eq!(&d.mem.bytes[16..32], &[0u8; 16]);
+        // Restart is a real relaunch: epoch and launches advance.
+        d.opinject.start().unwrap();
+        assert_eq!((d.opinject_epoch(), d.opinject_launches()), (2, 2));
+        assert_eq!(
+            d.submit_injected(sid, &OpCall::memcpy(mv, DEMO_WORDS, src.0, dst.0)),
+            Ok(1)
+        );
+        assert_eq!(word(d.mem.bytes, 28), 4);
+    }
+
+    #[test]
+    fn call_past_pinned_window_faults_and_leaves_memory() {
+        let mut backing = [0u8; 32];
+        fill_src(&mut backing);
+        let (mut d, sid, src, dst) = pinned_cp(&mut backing);
+        let mv = d.slot_version(SLOT_MEMCPY).unwrap();
+        // 5 words = 20 bytes; each pinned window is 16.
+        assert_eq!(
+            d.submit_injected(sid, &OpCall::memcpy(mv, DEMO_WORDS + 1, src.0, dst.0)),
+            Err(HalError::Fault)
+        );
+        // dst offset by one word runs off the end of its window.
+        assert_eq!(
+            d.submit_injected(sid, &OpCall::memcpy(mv, DEMO_WORDS, src.0, dst.0 + 4)),
+            Err(HalError::Fault)
+        );
+        assert!(d.last_cmd().is_none());
+        assert_eq!(d.iommu.submit_sid(), None);
+        assert_eq!(&d.mem.bytes[16..32], &[0u8; 16]);
+    }
+
+    #[test]
+    fn submit_seq_counts_successes_and_rehot_add_stales_old_scale() {
+        let mut backing = [0u8; 32];
+        fill_src(&mut backing);
+        let (mut d, sid, src, dst) = pinned_cp(&mut backing);
+        let mv = d.slot_version(SLOT_MEMCPY).unwrap();
+        assert_eq!(
+            d.submit_injected(sid, &OpCall::memcpy(mv, DEMO_WORDS, src.0, dst.0)),
+            Ok(1)
+        );
+        assert!(d
+            .submit_injected(sid, &OpCall::memcpy(mv + 7, DEMO_WORDS, src.0, dst.0))
+            .is_err());
+        assert_eq!(d.hot_add_scale(), Ok(1));
+        assert_eq!(d.hot_add_scale(), Ok(2));
+        assert_eq!(d.slot_version(SLOT_SCALE), Some(2));
+        assert_eq!((d.opinject_epoch(), d.opinject_launches()), (1, 1));
+        assert_eq!(
+            d.submit_injected(sid, &OpCall::scale(1, DEMO_WORDS, 5, src.0, dst.0)),
+            Err(HalError::BadArg)
+        );
+        assert_eq!(
+            d.submit_injected(sid, &OpCall::scale(2, DEMO_WORDS, 5, src.0, dst.0)),
+            Ok(2)
+        );
+        assert_eq!(word(d.mem.bytes, 16), 5);
+        assert_eq!(word(d.mem.bytes, 28), 20);
+    }
 }
