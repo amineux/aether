@@ -162,8 +162,12 @@ impl<M: DmaView> SoftNpuDevice<M> {
     }
 
     /// Tenant-checked unmap (Memory+MAP). Another tenant's pin is refused
-    /// (`HalError::Fault`) and left mapped.
+    /// (`HalError::Fault`) and left mapped. All pins remain held while the
+    /// software queue has submitted or unconsumed work (`HalError::Busy`).
     pub fn unmap_with_cap(&mut self, cap: &Capability, iova: PhysAddr) -> Result<(), HalError> {
+        if !self.mmio.queue_idle() {
+            return Err(HalError::Busy);
+        }
         self.iommu
             .unmap(cap, iova)
             .map(|_| ())

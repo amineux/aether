@@ -684,3 +684,23 @@ detachment while the sibling remains read-only. Host regressions exercise the
 actual ledger and journal together. This remains one boot template, not general
 fork, shared-image lifetime or all-ISA COW. Capability/DMA retirement and hardware
 quiescence are still required before last-root/shared-page reclamation.
+
+### DMA pin retirement waits for the software queue
+
+SoftNPU unmap now refuses with Busy until submitted, completed and driver-consumed
+queue indices agree. Doorbell/IRQ flags alone are insufficient: taking a job can
+clear the doorbell before its DMA has completed. This conservatively holds every
+pin while any queue work remains, including unrelated pins, and makes no mapping
+or per-root authority change on refusal. DmaPins keeps its stored authority so a
+correct caller can retry after completion consumption. SYS_UNMAP translates Busy
+to Again; exact-root/start and tenant/capability checks still apply.
+
+A host regression reproduced successful unmap immediately after a valid matrix
+job submission before this fix. The corrected path retains the pin, completes
+the calculation, refuses again before polling, then permits unmap after poll.
+Additional tests cover taken-but-incomplete work with clear notification flags,
+multiple jobs, failed execution, and direct driver calls. This is serialization
+of the synchronous software device, not hardware IOMMU/ATS invalidation, DMA
+engine shutdown or last-root teardown. Boot pins and physical pages are not
+released automatically; capability/DMA lifetime and hardware quiescence still
+need an explicit root-retirement protocol.

@@ -87,7 +87,7 @@ Entry is `svc #0`; the kernel returns with `eret`.
 | 2 | `send(ep_cptr, msg_ptr)` | `require(Endpoint, WRITE)` then fabric.send |
 | 3 | `recv(ep_cptr, msg_out)` | `require(Endpoint, READ)`; blocks if empty |
 | 4 | `map(mem_cptr, vaddr, flags)` | `require(Memory, MAP)`; USER bit on 2 MiB |
-| 5 | `unmap(vaddr, len)` | Same number and `(vaddr, len)` args. Drops the last `map` Soft-SMMU pin when `vaddr` hits that pin and the stored Memory+MAP cap authorizes it. Returns `0`, `-NoCap` if no pin cap is stored, or `-Fault` if the unmap is refused or missing. `len` is ignored. Not `munmap` of `SYS_MMAP` pages. |
+| 5 | `unmap(vaddr, len)` | Same number and `(vaddr, len)` args. Drops only the exact caller-root-owned `map` Soft-SMMU pin, using its stored Memory+MAP authority. Returns `0`, `-NoCap` if no tracked pins remain, `-Again` while submitted or unconsumed SoftNPU queue work prevents retirement, or `-Fault` for a missing/refused pin. Refusal preserves the pin for retry. `len` is ignored. Not `munmap` of `SYS_MMAP` pages. |
 | 6 | `accel_submit(queue_cptr, job_ptr)` | `require(AccelQueue, SUBMIT)` |
 | 7 | `accel_wait(queue_cptr, cpl_out)` | `require(AccelQueue, WAIT)`; blocks |
 | 8 | `arena_alloc(size, flags, bank)` | Mints a Memory cap |

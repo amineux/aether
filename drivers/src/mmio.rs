@@ -31,6 +31,8 @@ pub const REG_USED_IDX: usize = 0x14;
 pub const REG_IRQ_STATUS: usize = 0x18;
 pub const REG_IRQ_ACK: usize = 0x1C;
 pub const REG_AVAIL_IDX: usize = 0x20;
+// Existing driver-local completion cursor; not a new wire register.
+const REG_DRV_CURSOR: usize = 0x28;
 
 pub const IRQ_USED: u32 = 1;
 
@@ -394,6 +396,15 @@ impl AccelMmio {
         self.read_u32(REG_IRQ_STATUS) & IRQ_USED != 0
     }
 
+    /// All submitted work has completed and its used entries were consumed.
+    /// Doorbell/IRQ flags alone miss a job taken by the device but not yet
+    /// completed. This describes only this synchronous software queue.
+    pub fn queue_idle(&self) -> bool {
+        let avail = self.read_u32(REG_AVAIL_IDX);
+        let used = self.read_u32(REG_USED_IDX);
+        avail == used && used == self.read_u32(REG_DRV_CURSOR)
+    }
+
     /// Driver: write a job into the next avail slot and kick the doorbell.
     pub fn driver_submit(&mut self, job: &AccelJobDesc) -> Result<u32, ()> {
         if self.status() & STATUS_FAILED != 0 {
@@ -453,7 +464,6 @@ impl AccelMmio {
         if !self.irq_pending() && self.read_u32(REG_USED_IDX) == 0 {
             return None;
         }
-        const REG_DRV_CURSOR: usize = 0x28;
         let cursor = self.read_u32(REG_DRV_CURSOR);
         let used = self.read_u32(REG_USED_IDX);
         if cursor >= used {

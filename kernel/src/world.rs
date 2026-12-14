@@ -528,7 +528,10 @@ pub fn sys_unmap(vaddr: u64, _len: u64) -> Result<u64, SysError> {
         // succeeds. Refusing an unknown address cannot lose another live pin.
         w.dma_pins
             .unmap(&mut w.npu, owner_root, PhysAddr(vaddr))
-            .map_err(|_| SysError::Fault)?;
+            .map_err(|error| match error {
+                aether_hal::HalError::Busy => SysError::Again,
+                _ => SysError::Fault,
+            })?;
         Ok(0)
     })
 }

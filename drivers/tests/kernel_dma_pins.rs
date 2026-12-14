@@ -162,3 +162,113 @@ fn one_address_space_cannot_consume_another_spaces_pin_authority() {
     pins.unmap(&mut npu, 0x2000, b).unwrap();
     assert!(pins.is_empty());
 }
+
+#[test]
+fn submitted_dma_pin_survives_until_its_completion_is_consumed() {
+    use aether_core::accel::AccelJobDesc;
+    use aether_hal::AccelDevice;
+    let mut bytes = [0u8; 64];
+    bytes[..4].copy_from_slice(&3i32.to_le_bytes());
+    bytes[16..20].copy_from_slice(&7i32.to_le_bytes());
+    let mut npu = device(&mut bytes);
+    let owner = cap(1, CapRights::MEM_FULL);
+    let mut pins = DmaPins::<1>::new();
+    let pin = pins.map(&mut npu, 0x1000, &owner, PhysAddr(0), 64).unwrap();
+    let job = AccelJobDesc::matmul_i32(1, 1, 1, PhysAddr(0), PhysAddr(16), PhysAddr(32), 1);
+    npu.submit(&job).unwrap();
+    assert_eq!(pins.unmap(&mut npu, 0x1000, pin), Err(HalError::Busy));
+    assert!(!pins.is_empty());
+    assert_eq!(npu.iommu.resolve(pin), Some(PhysAddr(0)));
+    assert_eq!(npu.service().unwrap().status, 0);
+    // Device execution finished, but driver retirement is still outstanding.
+    assert_eq!(pins.unmap(&mut npu, 0x1000, pin), Err(HalError::Busy));
+    assert_eq!(npu.poll().unwrap().status, 0);
+    pins.unmap(&mut npu, 0x1000, pin).unwrap();
+    assert!(pins.is_empty());
+    assert!(npu.iommu.is_empty());
+    assert_eq!(
+        i32::from_le_bytes(npu.mem.bytes[32..36].try_into().unwrap()),
+        21
+    );
+}
+
+#[test]
+fn taken_work_blocks_unmap_even_when_notification_flags_are_clear() {
+    use aether_core::accel::{AccelJobDesc, Completion};
+    use aether_hal::AccelDevice;
+    let mut bytes = [0u8; 64];
+    let mut npu = device(&mut bytes);
+    let owner = cap(1, CapRights::MEM_FULL);
+    let pin = npu
+        .map_with_cap(&owner, MapRequest::pin(PhysAddr(0), 64))
+        .unwrap();
+    npu.submit(&AccelJobDesc::matmul_i32(
+        1,
+        1,
+        1,
+        PhysAddr(0),
+        PhysAddr(16),
+        PhysAddr(32),
+        1,
+    ))
+    .unwrap();
+    let (token, _) = npu.mmio.device_take_avail().unwrap();
+    assert!(!npu.doorbell_pending());
+    assert!(!npu.irq_pending());
+    assert_eq!(npu.unmap_with_cap(&owner, pin), Err(HalError::Busy));
+    assert!(npu.iommu.resolve(pin).is_some());
+    npu.mmio.device_complete(
+        token,
+        Completion {
+            job_seq: 1,
+            status: 0,
+            cycles: 0,
+        },
+    );
+    assert_eq!(npu.unmap_with_cap(&owner, pin), Err(HalError::Busy));
+    npu.poll().unwrap();
+    npu.unmap_with_cap(&owner, pin).unwrap();
+}
+
+#[test]
+fn every_queued_completion_must_retire_before_unmap_can_retry() {
+    use aether_core::accel::{AccelJobDesc, AccelOp};
+    use aether_hal::AccelDevice;
+    let mut bytes = [0u8; 64];
+    let mut npu = device(&mut bytes);
+    let owner = cap(1, CapRights::MEM_FULL);
+    let mut pins = DmaPins::<1>::new();
+    let pin = pins.map(&mut npu, 0x1000, &owner, PhysAddr(0), 64).unwrap();
+    let mut nop = AccelJobDesc::matmul_i32(1, 1, 1, PhysAddr(0), PhysAddr(0), PhysAddr(0), 1);
+    nop.op = AccelOp::Nop;
+    for _ in 0..2 {
+        npu.submit(&nop).unwrap();
+    }
+    for _ in 0..2 {
+        assert_eq!(npu.service().unwrap().status, 0);
+    }
+    npu.poll().unwrap();
+    assert_eq!(pins.unmap(&mut npu, 0x1000, pin), Err(HalError::Busy));
+    assert!(!pins.is_empty());
+    npu.poll().unwrap();
+    pins.unmap(&mut npu, 0x1000, pin).unwrap();
+    assert!(pins.is_empty());
+}
+
+#[test]
+fn failed_dma_job_keeps_pin_until_error_completion_is_consumed() {
+    use aether_core::accel::AccelJobDesc;
+    use aether_hal::AccelDevice;
+    let mut bytes = [0u8; 64];
+    let mut npu = device(&mut bytes);
+    let owner = cap(1, CapRights::MEM_FULL);
+    let mut pins = DmaPins::<1>::new();
+    let pin = pins.map(&mut npu, 0x1000, &owner, PhysAddr(0), 64).unwrap();
+    let bad = AccelJobDesc::matmul_i32(1, 1, 1, PhysAddr(4096), PhysAddr(16), PhysAddr(32), 1);
+    npu.submit(&bad).unwrap();
+    assert_eq!(npu.service().unwrap().status, -2);
+    assert_eq!(pins.unmap(&mut npu, 0x1000, pin), Err(HalError::Busy));
+    assert_eq!(npu.poll().unwrap().status, -2);
+    pins.unmap(&mut npu, 0x1000, pin).unwrap();
+    assert!(pins.is_empty());
+}
