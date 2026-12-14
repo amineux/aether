@@ -459,7 +459,14 @@ fn losing_the_last_pin_never_restores_identity_dma() {
                 dev.submit(&job).unwrap();
             }
             match revoke {
-                0 | 1 => dev.unmap_with_cap(&cap, iova).unwrap(),
+                0 => dev.unmap_with_cap(&cap, iova).unwrap(),
+                1 => {
+                    assert_eq!(dev.unmap_with_cap(&cap, iova), Err(aether_hal::HalError::Busy));
+                    assert!(dev.iommu.resolve(iova).is_some());
+                    // Trusted low-level revocation fault injection: ordinary
+                    // driver unmap now holds pins until queue retirement.
+                    dev.iommu.unmap(&cap, iova).unwrap();
+                }
                 2 => dev.iommu.flr(StreamId::from_raw(DEFAULT_STREAM)).unwrap(),
                 _ => dev.iommu = IommuMap::new(),
             }
