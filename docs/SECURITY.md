@@ -704,3 +704,19 @@ of the synchronous software device, not hardware IOMMU/ATS invalidation, DMA
 engine shutdown or last-root teardown. Boot pins and physical pages are not
 released automatically; capability/DMA lifetime and hardware quiescence still
 need an explicit root-retirement protocol.
+
+### Unread completion backpressure
+
+The software MMIO ring budgets submitted minus driver-consumed work, rather than
+submitted minus device-completed work. An unread used entry continues to own its
+slot. Before this fix, eight jobs serviced without polling allowed a ninth
+submission to overwrite a result before delivery. Full-ring refusal now changes
+neither the BAR nor SoftNPU's completed-fence state. Consuming one result admits
+exactly one new submission; queued descriptors and unread results retain order
+when the physical ring slot is reused.
+
+Host regressions exercise successful/error completion preservation, mixed queued
+and completed occupancy, repeated refusal/retry, and the actual driver plus DMA
+pin table. Pins remain held until all results are consumed, including work
+admitted after a single slot is released. No unsafe, wire-layout change, kernel
+root/page reclamation or hardware DMA-quiescence protocol is added.

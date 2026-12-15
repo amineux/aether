@@ -304,13 +304,15 @@ impl<M: DmaView> AccelDevice for SoftNpuDevice<M> {
 
     fn submit(&mut self, job: &AccelJobDesc) -> Result<u32, HalError> {
         let wired = self.job_to_iova(job);
+        let token = self.mmio.driver_submit(&wired).map_err(|_| HalError::Busy)?;
+        // Refusal must not erase the fence of already completed work.
         self.fence_done = false;
         self.last_fence = if job.fence_id != 0 {
             Some(job.fence_id)
         } else {
             None
         };
-        self.mmio.driver_submit(&wired).map_err(|_| HalError::Busy)
+        Ok(token)
     }
 
     fn poll(&mut self) -> Option<Completion> {
