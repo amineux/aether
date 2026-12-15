@@ -225,6 +225,13 @@ SoftNpuDevice::service (IRQ — x86 LAPIC self-IPI / RISC-V PLIC / aarch64 GIC S
 AccelDevice::poll    → read used[i], ack IRQ
 ```
 
+The eight slots cover the full submission-to-poll lifetime: completed but unread
+used entries still occupy capacity. `submit` returns Busy without changing the
+BAR when submitted minus driver-consumed work reaches eight; each `poll` releases
+one slot. Device completion alone does not release capacity. SoftNPU also keeps
+its previously completed fence metadata when a submission is refused. This is
+the software MMIO queue policy, not a hardware queue or engine-quiescence claim.
+
 `SoftNpuDevice` is the backend executor on path B. The kernel driver
 never calls `SoftNpu::execute` in-process on the submit path. `make qemu`
 still needs only stock QEMU.

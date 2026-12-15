@@ -411,8 +411,13 @@ impl AccelMmio {
             return Err(());
         }
         let idx = self.read_u32(REG_AVAIL_IDX);
+        // A slot remains occupied until the driver consumes its completion;
+        // device completion alone cannot authorize overwriting an unread result.
         let used = self.read_u32(REG_USED_IDX);
-        if idx.wrapping_sub(used) as usize >= VIRTQ_SIZE {
+        let consumed = self.read_u32(REG_DRV_CURSOR);
+        if idx.wrapping_sub(used) as usize >= VIRTQ_SIZE
+            || idx.wrapping_sub(consumed) as usize >= VIRTQ_SIZE
+        {
             return Err(());
         }
         let slot = (idx as usize) % VIRTQ_SIZE;
