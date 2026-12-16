@@ -720,3 +720,21 @@ and completed occupancy, repeated refusal/retry, and the actual driver plus DMA
 pin table. Pins remain held until all results are consumed, including work
 admitted after a single slot is released. No unsafe, wire-layout change, kernel
 root/page reclamation or hardware DMA-quiescence protocol is added.
+
+### Software queue counter rollover
+
+The Rust MMIO queue advances all four u32 cursors with wrapping addition. Empty
+checks use cursor equality; doorbell/IRQ clearing uses equality of the next
+wrapped cursor and producer cursor. This avoids debug overflow panics and the
+optimized-build stall where a high consumer cursor was mistaken for an empty
+queue after the producer wrapped to zero. Polling tests actual producer/consumer
+equality even without an IRQ flag, so wrapped used=0 cannot hide unread work.
+
+A seeded boundary regression failed before the fix in both debug (overflow) and
+release (wrapped avail job lost). Three regressions verify continued operation,
+full-ring refusal without BAR mutation, exactly-one-slot reuse per consumed
+completion, FIFO delivery, error completions, and polling without notification.
+They exercise the actual Rust queue near u32::MAX without billions of warmup
+jobs. Existing golden wire/trace and pin-retirement gates remain. This does not
+add a hardware DMA-quiescence or root-reclamation protocol, validate arbitrary
+corrupted cursor states, or change the optional C QEMU-device implementation.

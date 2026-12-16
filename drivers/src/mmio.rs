@@ -31,7 +31,8 @@ pub const REG_USED_IDX: usize = 0x14;
 pub const REG_IRQ_STATUS: usize = 0x18;
 pub const REG_IRQ_ACK: usize = 0x1C;
 pub const REG_AVAIL_IDX: usize = 0x20;
-// Existing driver-local completion cursor; not a new wire register.
+// Existing device/driver-local cursors; not new wire registers.
+const REG_DEV_CURSOR: usize = 0x24;
 const REG_DRV_CURSOR: usize = 0x28;
 
 pub const IRQ_USED: u32 = 1;
@@ -422,7 +423,7 @@ impl AccelMmio {
         }
         let slot = (idx as usize) % VIRTQ_SIZE;
         self.write_job(slot, &AccelJobWire::from_job(job));
-        self.write_u32(REG_AVAIL_IDX, idx + 1);
+        self.write_u32(REG_AVAIL_IDX, idx.wrapping_add(1));
         self.write_u32(REG_DOORBELL, 1);
         Ok(idx)
     }
@@ -434,20 +435,18 @@ impl AccelMmio {
         }
         let avail = self.read_u32(REG_AVAIL_IDX);
         let taken = self.read_u32(REG_USED_IDX);
-        // Device-local cursor: how many we have already consumed lives in
-        // a reserved nibble of irq_ack's high half? Use the used ring fill
-        // count: jobs in flight = avail - used (after complete). Before
-        // complete, we need a consume cursor. Store it at 0x24.
-        const REG_DEV_CURSOR: usize = 0x24;
+        // Separate consume cursor: completion may lag device take. All
+        // cursors advance modulo u32; numeric ordering fails across rollover.
         let cursor = self.read_u32(REG_DEV_CURSOR);
-        if cursor >= avail {
+        if cursor == avail {
             self.write_u32(REG_DOORBELL, 0);
             return None;
         }
         let slot = (cursor as usize) % VIRTQ_SIZE;
         let job = self.read_job(slot).to_job();
-        self.write_u32(REG_DEV_CURSOR, cursor + 1);
-        if cursor + 1 >= avail {
+        let next = cursor.wrapping_add(1);
+        self.write_u32(REG_DEV_CURSOR, next);
+        if next == avail {
             self.write_u32(REG_DOORBELL, 0);
         }
         let _ = taken;
@@ -459,27 +458,30 @@ impl AccelMmio {
         let idx = self.read_u32(REG_USED_IDX);
         let slot = (idx as usize) % VIRTQ_SIZE;
         self.write_used(slot, cpl);
-        self.write_u32(REG_USED_IDX, idx + 1);
+        self.write_u32(REG_USED_IDX, idx.wrapping_add(1));
         self.write_u32(REG_IRQ_STATUS, self.read_u32(REG_IRQ_STATUS) | IRQ_USED);
         let _ = token;
     }
 
     /// Driver: read one used completion and ack the IRQ if the ring is empty.
     pub fn driver_poll_used(&mut self) -> Option<Completion> {
-        if !self.irq_pending() && self.read_u32(REG_USED_IDX) == 0 {
+        if !self.irq_pending()
+            && self.read_u32(REG_USED_IDX) == self.read_u32(REG_DRV_CURSOR)
+        {
             return None;
         }
         let cursor = self.read_u32(REG_DRV_CURSOR);
         let used = self.read_u32(REG_USED_IDX);
-        if cursor >= used {
+        if cursor == used {
             self.write_u32(REG_IRQ_ACK, 1);
             self.write_u32(REG_IRQ_STATUS, self.read_u32(REG_IRQ_STATUS) & !IRQ_USED);
             return None;
         }
         let slot = (cursor as usize) % VIRTQ_SIZE;
         let cpl = self.read_used(slot);
-        self.write_u32(REG_DRV_CURSOR, cursor + 1);
-        if cursor + 1 >= used {
+        let next = cursor.wrapping_add(1);
+        self.write_u32(REG_DRV_CURSOR, next);
+        if next == used {
             self.write_u32(REG_IRQ_ACK, 1);
             self.write_u32(REG_IRQ_STATUS, self.read_u32(REG_IRQ_STATUS) & !IRQ_USED);
         }
@@ -690,5 +692,116 @@ mod tests {
         mmio.write_u32(REG_QSIZE, 3);
         assert!(!mmio.negotiate());
         assert_eq!(mmio.status(), STATUS_FAILED);
+    }
+
+    // Seed a consistent long-running queue without executing 2^32 jobs.
+    fn seed_queue_cursors(mmio: &mut AccelMmio, start: u32) {
+        for reg in [REG_AVAIL_IDX, REG_USED_IDX, REG_DEV_CURSOR, REG_DRV_CURSOR] {
+            mmio.write_u32(reg, start);
+        }
+    }
+
+    #[test]
+    fn queue_cursors_roll_over_without_panicking_or_stalling() {
+        let mut mmio = AccelMmio::new();
+        seed_queue_cursors(&mut mmio, u32::MAX);
+        let job = AccelJobDesc::matmul_i32(1, 1, 1, PhysAddr(0), PhysAddr(16), PhysAddr(32), 1);
+        for (token, seq) in [(u32::MAX, 41), (0, 42)] {
+            assert_eq!(mmio.driver_submit(&job), Ok(token));
+            assert!(!mmio.queue_idle());
+            let (taken, _) = mmio.device_take_avail().expect("wrapped avail job lost");
+            assert_eq!(taken, token);
+            assert!(!mmio.doorbell_pending());
+            let expected = Completion {
+                job_seq: seq,
+                status: 0,
+                cycles: 17,
+            };
+            mmio.device_complete(taken, expected);
+            assert!(mmio.irq_pending());
+            assert_eq!(mmio.driver_poll_used(), Some(expected));
+            assert!(!mmio.irq_pending());
+            assert_eq!(mmio.driver_poll_used(), None);
+            assert!(mmio.queue_idle());
+        }
+    }
+
+    #[test]
+    fn rollover_keeps_full_ring_backpressure_and_fifo_reuse() {
+        let mut mmio = AccelMmio::new();
+        seed_queue_cursors(&mut mmio, u32::MAX - 3);
+        let make_job =
+            |seq| AccelJobDesc::matmul_i32(seq, 1, 1, PhysAddr(0), PhysAddr(16), PhysAddr(32), 1);
+        for seq in 1..=8 {
+            mmio.driver_submit(&make_job(seq)).unwrap();
+        }
+        let before = mmio.as_bytes().to_vec();
+        for _ in 0..3 {
+            assert!(mmio.driver_submit(&make_job(9)).is_err());
+            assert_eq!(mmio.as_bytes(), before);
+        }
+        for seq in 1..=4 {
+            let (token, job) = mmio.device_take_avail().unwrap();
+            assert_eq!(job.m, seq);
+            mmio.device_complete(
+                token,
+                Completion {
+                    job_seq: seq,
+                    status: -2,
+                    cycles: seq,
+                },
+            );
+        }
+        assert_eq!(mmio.read_u32(REG_USED_IDX), 0);
+        assert!(mmio.irq_pending());
+        assert!(mmio.driver_submit(&make_job(9)).is_err()); // Completed is not consumed.
+        for seq in 1..=4 {
+            assert_eq!(mmio.driver_poll_used().unwrap().job_seq, seq);
+            mmio.driver_submit(&make_job(seq + 8)).unwrap();
+            assert!(mmio.driver_submit(&make_job(13)).is_err()); // Exactly one slot.
+        }
+        for seq in 5..=12 {
+            let (token, job) = mmio.device_take_avail().unwrap();
+            assert_eq!(job.m, seq);
+            mmio.device_complete(
+                token,
+                Completion {
+                    job_seq: seq,
+                    status: 0,
+                    cycles: seq,
+                },
+            );
+        }
+        assert!(!mmio.queue_idle());
+        for seq in 5..=12 {
+            let c = mmio.driver_poll_used().unwrap();
+            assert_eq!((c.job_seq, c.status, c.cycles), (seq, 0, seq));
+        }
+        assert_eq!(mmio.driver_poll_used(), None);
+        assert!(!mmio.doorbell_pending());
+        assert!(!mmio.irq_pending());
+        assert!(mmio.queue_idle());
+    }
+
+    #[test]
+    fn zero_used_index_after_rollover_does_not_hide_a_polled_completion() {
+        let mut mmio = AccelMmio::new();
+        seed_queue_cursors(&mut mmio, u32::MAX);
+        let job = AccelJobDesc::matmul_i32(1, 1, 1, PhysAddr(0), PhysAddr(16), PhysAddr(32), 1);
+        let token = mmio.driver_submit(&job).unwrap();
+        mmio.device_take_avail().unwrap();
+        let c = Completion {
+            job_seq: 7,
+            status: -2,
+            cycles: 0,
+        };
+        mmio.device_complete(token, c);
+        assert_eq!(mmio.read_u32(REG_USED_IDX), 0);
+        // Model a lost/cleared notification. Poll must consult the cursors,
+        // not confuse wrapped used=0 with a never-used empty ring.
+        mmio.write_u32(REG_IRQ_STATUS, 0);
+        assert_eq!(mmio.driver_poll_used(), Some(c));
+        assert_eq!(mmio.driver_poll_used(), None);
+        assert!(mmio.queue_idle());
     }
 }
