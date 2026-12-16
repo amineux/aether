@@ -454,4 +454,177 @@ mod tests {
         let serviced = d.service().unwrap();
         assert_eq!(serviced.status, -2);
     }
+
+    #[test]
+    fn map_hal_error_folds_every_map_error() {
+        assert_eq!(map_hal_error(MapError::NoMemoryCap), HalError::NoMemoryCap);
+        for e in [MapError::BadRange, MapError::Overlap] {
+            assert_eq!(map_hal_error(e), HalError::BadArg, "{e:?}");
+        }
+        for e in [MapError::TableFull, MapError::SidBudget] {
+            assert_eq!(map_hal_error(e), HalError::Busy, "{e:?}");
+        }
+        for e in [
+            MapError::NotMapped,
+            MapError::CrossTenant,
+            MapError::WrongStream,
+            MapError::StreamAbort,
+            MapError::Stage2Fault,
+            MapError::SubmitSid,
+        ] {
+            assert_eq!(map_hal_error(e), HalError::Fault, "{e:?}");
+        }
+    }
+
+    #[test]
+    fn path_a_refuses_caps_without_memory_map_and_empty_pins() {
+        let mut backing = [0u8; 256];
+        let mut d = path_a_dev(&mut backing);
+        let read_only =
+            Capability::new(CapKind::Memory, CapRights(CapRights::READ), 1, TenantId(1))
+                .with_generation(1);
+        let endpoint = Capability::new(CapKind::Endpoint, CapRights::MEM_FULL, 1, TenantId(1))
+            .with_generation(1);
+        for cap in [read_only, endpoint] {
+            assert_eq!(d.bind_stream(&cap), Err(HalError::NoMemoryCap));
+            assert_eq!(
+                d.map_with_cap(&cap, MapRequest::pin(PhysAddr(0), 64)),
+                Err(HalError::NoMemoryCap)
+            );
+        }
+        assert_eq!(
+            d.iommu.stream_state(path_a_sid()),
+            StreamState::Unbound,
+            "a refused cap does not capture the path-A SID"
+        );
+        assert_eq!(
+            d.map_with_cap(&mem_cap(), MapRequest::pin(PhysAddr(0), 0)),
+            Err(HalError::BadArg),
+            "a zero-length pin is BadRange -> BadArg"
+        );
+        assert!(d.iommu.is_empty());
+    }
+
+    #[test]
+    fn map_with_cap_restamps_any_request_stream_onto_path_a() {
+        let mut backing = [0u8; 256];
+        let mut d = path_a_dev(&mut backing);
+        let req = MapRequest::pin_stream(PhysAddr(0), 64, DEFAULT_STREAM);
+        let iova = d.map_with_cap(&mem_cap(), req).unwrap();
+        assert_eq!(d.iommu.stream_state(path_a_sid()), StreamState::Bound);
+        assert_eq!(d.translate(PhysAddr(8)), Some(PhysAddr(iova.0 + 8)));
+        assert_eq!(
+            d.translate_stream(path_a_sid().raw(), PhysAddr(8)),
+            Some(PhysAddr(iova.0 + 8))
+        );
+        assert_eq!(
+            d.translate_stream(DEFAULT_STREAM, PhysAddr(8)),
+            None,
+            "the caller's path-B stream id is overwritten, not honoured"
+        );
+    }
+
+    #[test]
+    fn unmap_with_cap_refuses_another_tenant_and_keeps_the_pin() {
+        let mut backing = [0u8; 256];
+        let mut d = path_a_dev(&mut backing);
+        let owner = mem_cap();
+        let iova = d
+            .map_with_cap(&owner, MapRequest::pin(PhysAddr(0), 64))
+            .unwrap();
+        let foreign = Capability::new(CapKind::Memory, CapRights::MEM_FULL, 2, TenantId(2))
+            .with_generation(1);
+        assert_eq!(
+            d.unmap_with_cap(&foreign, iova),
+            Err(HalError::Fault),
+            "CrossTenant surfaces as Fault"
+        );
+        assert_eq!(
+            d.translate(PhysAddr(0)),
+            Some(iova),
+            "foreign unmap left the pin mapped"
+        );
+        assert_eq!(
+            d.unmap(iova),
+            Err(HalError::NoMemoryCap),
+            "tenant-less AccelDevice::unmap is refused"
+        );
+        assert_eq!(d.translate(PhysAddr(0)), Some(iova));
+        assert_eq!(d.unmap_with_cap(&owner, iova), Ok(()));
+        assert_eq!(d.translate(PhysAddr(0)), None);
+        assert!(d.iommu.is_empty());
+        assert_eq!(
+            d.unmap_with_cap(&owner, iova),
+            Err(HalError::Fault),
+            "a second unmap is NotMapped -> Fault"
+        );
+    }
+
+    #[test]
+    fn submit_refuses_unpinned_or_bad_shape_jobs_without_queueing() {
+        let mut backing = [0u8; 256];
+        let mut d = path_a_dev(&mut backing);
+        assert!(d.probe().is_ok());
+        let job = AccelJobDesc::matmul_i32(2, 2, 2, PhysAddr(0), PhysAddr(16), PhysAddr(32), 1);
+        assert_eq!(
+            d.submit(&job),
+            Err(HalError::Fault),
+            "no pins at all is StreamAbort -> Fault"
+        );
+        assert!(!d.doorbell_pending());
+
+        // Pin only A: B and C have no IOVA on the path-A stream.
+        let cap = mem_cap();
+        d.map_with_cap(&cap, MapRequest::pin(PhysAddr(0), 16))
+            .unwrap();
+        assert_eq!(d.submit(&job), Err(HalError::Fault));
+        assert!(!d.doorbell_pending());
+
+        let mut bad = job;
+        bad.m = 0;
+        assert_eq!(
+            d.submit(&bad),
+            Err(HalError::BadArg),
+            "a shape refused by dma_spans is BadRange -> BadArg"
+        );
+        assert!(!d.doorbell_pending());
+        assert!(d.service().is_none(), "nothing reached the avail ring");
+        assert!(d.poll().is_none());
+    }
+
+    #[test]
+    fn nop_needs_no_pins_and_completes_on_the_path_a_stream() {
+        let mut backing = [0u8; 256];
+        let mut d = path_a_dev(&mut backing);
+        assert!(d.probe().is_ok());
+        let mut nop = AccelJobDesc::matmul_i32(2, 2, 2, PhysAddr(0), PhysAddr(16), PhysAddr(32), 1);
+        nop.op = AccelOp::Nop;
+        assert!(d.iommu.is_empty());
+        d.submit(&nop).unwrap();
+        let wire = d.peek_job_wire(0);
+        assert_eq!(wire.flags, path_a_sid().raw());
+        assert_eq!(wire.a, 0, "Nop operands are not translated");
+        assert_eq!(wire.c, 32);
+        let serviced = d.service().unwrap();
+        assert_eq!(serviced.status, 0);
+        assert!(d.irq_pending());
+        assert_eq!(d.poll().unwrap().status, 0);
+        assert_eq!(
+            d.mem.load_i32(PhysAddr(32)).unwrap(),
+            0,
+            "Nop writes nothing"
+        );
+        assert!(d.service().is_none());
+    }
+
+    #[test]
+    fn service_on_an_idle_ring_returns_none() {
+        let mut backing = [0u8; 256];
+        let mut d = path_a_dev(&mut backing);
+        assert!(d.probe().is_ok());
+        assert!(!d.doorbell_pending());
+        assert!(d.service().is_none());
+        assert!(!d.irq_pending());
+        assert!(d.poll().is_none());
+    }
 }
