@@ -232,6 +232,14 @@ one slot. Device completion alone does not release capacity. SoftNPU also keeps
 its previously completed fence metadata when a submission is refused. This is
 the software MMIO queue policy, not a hardware queue or engine-quiescence claim.
 
+The Rust software MMIO cursors advance modulo 2^32. Empty checks compare cursor
+equality rather than unsigned numeric order, and notification clearing compares
+the next wrapped cursor with the producer cursor. A wrapped used index of zero
+is not an empty-ring sentinel: polling still delivers unread results if the IRQ
+flag was lost/cleared. The eight-slot occupancy bounds above remain enforced
+across rollover. Boundary tests seed consistent near-maximum cursors; they do
+not represent billions of executed jobs or optional C QEMU-device validation.
+
 `SoftNpuDevice` is the backend executor on path B. The kernel driver
 never calls `SoftNpu::execute` in-process on the submit path. `make qemu`
 still needs only stock QEMU.
