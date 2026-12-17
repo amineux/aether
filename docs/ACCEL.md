@@ -109,6 +109,14 @@ Rust host Path-A contract, not a change to the optional QEMU C device or physica
 SMMU isolation. Other adapters are unchanged; no system-wide scatter/gather or
 concurrent pin/DMA transaction is claimed.
 
+`PathABar::unmap_with_cap` retains all pins with `HalError::Busy` while its
+software queue has submitted or unconsumed work, including DMA-fault results.
+The owner can retry after every completion has been polled; idle unmap still
+checks Memory+MAP, tenant and stream authority. This conservative queue-wide
+guard matches SoftNPU, including unrelated pins. Direct mutation of the public
+software IOMMU table remains available for fault injection and is outside this
+guard. This does not add hardware quiescence or change the optional QEMU C device.
+
 Path-B `SoftNpuDevice` applies the same full-span continuity gate before any DMA
 callback. It selects the bound stream owning each operand's disjoint IOVA base
 and requires that entire operand to resolve on that stream. Valid nondefault
