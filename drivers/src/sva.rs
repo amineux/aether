@@ -209,4 +209,316 @@ mod tests {
         assert_eq!(a.service().unwrap().status, 0);
         assert_eq!(b.service().unwrap().status, 0);
     }
+
+    fn dev(backing: &mut [u8]) -> SoftCommandProcessor<SliceMem<'_>> {
+        SoftCommandProcessor::new(SliceMem {
+            base: PhysAddr(0),
+            bytes: backing,
+        })
+    }
+
+    fn sid0() -> StreamId {
+        StreamId::accel(ChipletId(0), TileId(2), CP_SSID)
+    }
+
+    fn read_only_cap() -> Capability {
+        Capability::new(CapKind::Memory, CapRights(CapRights::READ), 3, TenantId(1))
+            .with_generation(1)
+    }
+
+    fn activity_cap() -> Capability {
+        Capability::new(CapKind::Activity, CapRights::ACTIVITY_FULL, 1, TenantId(1))
+    }
+
+    fn tenant2_cap() -> Capability {
+        Capability::new(CapKind::Memory, CapRights::MEM_FULL, 5, TenantId(2)).with_generation(1)
+    }
+
+    #[test]
+    fn bind_and_map_refuse_read_only_or_non_memory_caps_without_binding() {
+        let mut backing = [0u8; 256];
+        let mut d = dev(&mut backing);
+        let sid = sid0();
+        assert_eq!(d.iommu.sid_for_mm(SVA_MM), None);
+        for cap in [read_only_cap(), activity_cap()] {
+            assert_eq!(
+                d.bind_sva_with_cap(&cap, sid, SVA_MM).unwrap_err(),
+                HalError::NoMemoryCap
+            );
+            assert_eq!(
+                d.bind_and_map_va(&cap, sid, SVA_MM, PhysAddr(SVA_VA), PhysAddr(0), 256)
+                    .unwrap_err(),
+                HalError::NoMemoryCap
+            );
+            assert_eq!(d.iommu.sid_for_mm(SVA_MM), None, "nothing bound");
+            assert_eq!(d.iommu.mm_of(sid), None);
+        }
+        // A good bind, then the same caps cannot pin a VA either.
+        d.bind_sva_with_cap(&mem_cap(), sid, SVA_MM).unwrap();
+        for cap in [read_only_cap(), activity_cap()] {
+            assert_eq!(
+                d.map_va_with_cap(&cap, sid, PhysAddr(SVA_VA), PhysAddr(0), 256)
+                    .unwrap_err(),
+                HalError::NoMemoryCap
+            );
+        }
+        assert_eq!(d.iommu.len(), 0);
+        assert_eq!(d.iommu.mm_of(sid), Some(SVA_MM));
+        assert_eq!(
+            d.map_va_with_cap(&mem_cap(), sid, PhysAddr(SVA_VA), PhysAddr(0), 256),
+            Ok(PhysAddr(SVA_VA))
+        );
+    }
+
+    #[test]
+    fn reserved_mm_bind_is_badarg_and_map_before_bind_is_fault() {
+        let mut backing = [0u8; 256];
+        let mut d = dev(&mut backing);
+        let sid = sid0();
+        assert_eq!(
+            d.bind_sva_with_cap(&mem_cap(), sid, MmId(0)).unwrap_err(),
+            HalError::BadArg,
+            "mm 0 is the reserved PASID-0 analogue"
+        );
+        assert_eq!(
+            d.bind_and_map_va(&mem_cap(), sid, MmId(0), PhysAddr(SVA_VA), PhysAddr(0), 256)
+                .unwrap_err(),
+            HalError::BadArg
+        );
+        assert_eq!(d.iommu.mm_of(sid), None);
+        assert_eq!(d.iommu.sid_for_mm(MmId(0)), None);
+        assert_eq!(d.iommu.len(), 0);
+        // Mapping a VA on a SID that was never SVA-bound is a stream abort.
+        assert_eq!(
+            d.map_va_with_cap(&mem_cap(), sid, PhysAddr(SVA_VA), PhysAddr(0), 256)
+                .unwrap_err(),
+            HalError::Fault
+        );
+        assert_eq!(d.iommu.len(), 0);
+    }
+
+    #[test]
+    fn bind_sticks_when_the_following_map_fails() {
+        let mut backing = [0u8; 256];
+        let mut d = dev(&mut backing);
+        let sid = sid0();
+        let cap = mem_cap();
+        assert_eq!(d.iommu.sid_for_mm(SVA_MM), None);
+        assert_eq!(
+            d.bind_and_map_va(&cap, sid, SVA_MM, PhysAddr(SVA_VA), PhysAddr(0), 0)
+                .unwrap_err(),
+            HalError::BadArg,
+            "zero-length pin"
+        );
+        // The bind half already succeeded and is not rolled back.
+        assert_eq!(d.iommu.sid_for_mm(SVA_MM), Some(sid));
+        assert_eq!(d.iommu.mm_of(sid), Some(SVA_MM));
+        assert_eq!(d.iommu.len(), 0);
+        assert_eq!(
+            d.map_va_with_cap(&cap, sid, PhysAddr(u64::MAX - 1), PhysAddr(0), 0x10)
+                .unwrap_err(),
+            HalError::BadArg,
+            "VA range overflow"
+        );
+        assert_eq!(d.iommu.len(), 0);
+        // The surviving binding lets a later map succeed without re-binding.
+        assert_eq!(
+            d.map_va_with_cap(&cap, sid, PhysAddr(SVA_VA), PhysAddr(0), 128),
+            Ok(PhysAddr(SVA_VA))
+        );
+        assert_eq!(d.iommu.len(), 1);
+        // A different mm on the same SID is refused because the first bind stuck.
+        assert_eq!(
+            d.bind_sva_with_cap(&cap, sid, MmId(0x0200)).unwrap_err(),
+            HalError::BadArg
+        );
+    }
+
+    #[test]
+    fn rebind_same_pair_is_idempotent_other_pair_or_tenant_is_refused() {
+        let mut backing = [0u8; 256];
+        let mut d = dev(&mut backing);
+        let sid = sid0();
+        let cap = mem_cap();
+        assert_eq!(d.bind_sva_with_cap(&cap, sid, SVA_MM), Ok(CP_SSID));
+        assert_eq!(
+            d.bind_sva_with_cap(&cap, sid, SVA_MM),
+            Ok(CP_SSID),
+            "re-bind of the same mm/SID pair"
+        );
+        assert_eq!(
+            d.bind_sva_with_cap(&cap, sid, MmId(0x0200)).unwrap_err(),
+            HalError::BadArg,
+            "same SID, different mm"
+        );
+        assert_eq!(
+            d.bind_sva_with_cap(&cap, sid.with_ssid(2), SVA_MM)
+                .unwrap_err(),
+            HalError::BadArg,
+            "same mm, sibling SSID"
+        );
+        let other_tile = StreamId::accel(ChipletId(0), TileId(3), CP_SSID);
+        assert_eq!(
+            d.bind_sva_with_cap(&cap, other_tile, SVA_MM).unwrap_err(),
+            HalError::BadArg,
+            "same mm, other tile's SID"
+        );
+        assert_eq!(
+            d.bind_sva_with_cap(&tenant2_cap(), sid, SVA_MM)
+                .unwrap_err(),
+            HalError::Fault,
+            "another tenant on the bound SID"
+        );
+        assert_eq!(d.iommu.sid_for_mm(SVA_MM), Some(sid));
+        assert_eq!(d.iommu.mm_of(sid), Some(SVA_MM));
+        assert_eq!(d.iommu.sid_for_mm(MmId(0x0200)), None);
+        assert_eq!(d.iommu.mm_of(sid.with_ssid(2)), None);
+    }
+
+    #[test]
+    fn map_overlap_is_badarg_and_other_tenant_map_is_fault() {
+        let mut backing = [0u8; 256];
+        let mut d = dev(&mut backing);
+        let sid = sid0();
+        let cap = mem_cap();
+        d.bind_sva_with_cap(&cap, sid, SVA_MM).unwrap();
+        d.map_va_with_cap(&cap, sid, PhysAddr(SVA_VA), PhysAddr(0), 128)
+            .unwrap();
+        assert_eq!(
+            d.map_va_with_cap(&cap, sid, PhysAddr(SVA_VA + 64), PhysAddr(200), 64)
+                .unwrap_err(),
+            HalError::BadArg,
+            "overlapping process VA"
+        );
+        assert_eq!(
+            d.map_va_with_cap(&cap, sid, PhysAddr(SVA_VA + 0x1000), PhysAddr(0), 64)
+                .unwrap_err(),
+            HalError::BadArg,
+            "overlapping backing PA"
+        );
+        assert_eq!(
+            d.map_va_with_cap(
+                &tenant2_cap(),
+                sid,
+                PhysAddr(SVA_VA + 0x1000),
+                PhysAddr(200),
+                64
+            )
+            .unwrap_err(),
+            HalError::Fault,
+            "another tenant on the bound SID"
+        );
+        assert_eq!(d.iommu.len(), 1);
+        // Adjacent VA and PA ranges are admitted.
+        assert_eq!(
+            d.map_va_with_cap(&cap, sid, PhysAddr(SVA_VA + 128), PhysAddr(128), 64),
+            Ok(PhysAddr(SVA_VA + 128))
+        );
+        assert_eq!(d.iommu.len(), 2);
+    }
+
+    #[test]
+    fn foreign_or_capless_unmap_is_refused_and_pin_stays_mapped() {
+        let mut backing = [0u8; 256];
+        let mut d = dev(&mut backing);
+        let sid = sid0();
+        let cap = mem_cap();
+        d.bind_sva_with_cap(&cap, sid, SVA_MM).unwrap();
+        d.map_va_with_cap(&cap, sid, PhysAddr(SVA_VA), PhysAddr(0), 128)
+            .unwrap();
+        let va = PhysAddr(SVA_VA);
+        assert_eq!(
+            d.unmap_va(&tenant2_cap(), sid, va).unwrap_err(),
+            HalError::Fault
+        );
+        assert_eq!(
+            d.unmap_va_keep_atc(&tenant2_cap(), sid, va).unwrap_err(),
+            HalError::Fault
+        );
+        assert_eq!(
+            d.unmap_va(&read_only_cap(), sid, va).unwrap_err(),
+            HalError::NoMemoryCap
+        );
+        assert_eq!(
+            d.unmap_va(&cap, sid.with_ssid(2), va).unwrap_err(),
+            HalError::Fault,
+            "owner cap but a different SSID"
+        );
+        assert_eq!(
+            d.unmap_va_keep_atc(&cap, sid.with_ssid(2), va).unwrap_err(),
+            HalError::Fault
+        );
+        assert_eq!(
+            AccelDevice::unmap_va(&mut d, sid.raw(), va).unwrap_err(),
+            HalError::NoMemoryCap,
+            "tenant-less trait unmap"
+        );
+        assert_eq!(d.iommu.len(), 1, "every refusal left the pin mapped");
+        assert_eq!(
+            d.iommu.walk(sid, va).map(|w| w.pa),
+            Ok(PhysAddr(0)),
+            "pin still translates"
+        );
+        d.unmap_va(&cap, sid, va).unwrap();
+        assert_eq!(d.iommu.len(), 0);
+    }
+
+    #[test]
+    fn unmap_never_mapped_double_unmap_and_interior_offset() {
+        let mut backing = [0u8; 256];
+        let mut d = dev(&mut backing);
+        let sid = sid0();
+        let cap = mem_cap();
+        d.bind_sva_with_cap(&cap, sid, SVA_MM).unwrap();
+        let va = PhysAddr(SVA_VA);
+        assert_eq!(d.unmap_va(&cap, sid, va).unwrap_err(), HalError::Fault);
+        assert_eq!(
+            d.unmap_va_keep_atc(&cap, sid, va).unwrap_err(),
+            HalError::Fault
+        );
+        d.map_va_with_cap(&cap, sid, va, PhysAddr(0), 128).unwrap();
+        // An address inside the pin (not only its base) finds and drops it.
+        d.unmap_va(&cap, sid, PhysAddr(SVA_VA + 8)).unwrap();
+        assert_eq!(d.iommu.len(), 0);
+        assert_eq!(
+            d.iommu.walk(sid, va),
+            Err(aether_core::iommu::MapError::NotMapped)
+        );
+        assert_eq!(d.unmap_va(&cap, sid, va).unwrap_err(), HalError::Fault);
+        assert_eq!(
+            d.unmap_va_keep_atc(&cap, sid, va).unwrap_err(),
+            HalError::Fault
+        );
+        // Unmapping pins does not unbind the mm.
+        assert_eq!(d.iommu.sid_for_mm(SVA_MM), Some(sid));
+        assert_eq!(d.iommu.mm_of(sid), Some(SVA_MM));
+    }
+
+    #[test]
+    fn keep_atc_unmap_drops_pin_but_leaves_ssid_atc_entry() {
+        let mut backing = [0u8; 256];
+        let mut d = dev(&mut backing);
+        let sid = sid0();
+        let cap = mem_cap();
+        d.bind_sva_with_cap(&cap, sid, SVA_MM).unwrap();
+        let va = PhysAddr(SVA_VA);
+        d.map_va_with_cap(&cap, sid, va, PhysAddr(0), 128).unwrap();
+        assert_eq!(d.iommu.atc_len(), 0);
+        assert_eq!(d.iommu.resolve_ats(sid.raw(), va), Ok(PhysAddr(0)));
+        assert_eq!(d.iommu.atc_len(), 1);
+        d.unmap_va_keep_atc(&cap, sid, va).unwrap();
+        assert_eq!(d.iommu.len(), 0);
+        assert_eq!(d.iommu.atc_len(), 1, "SSID ATC entry survives keep_atc");
+        assert_eq!(
+            d.unmap_va(&cap, sid, va).unwrap_err(),
+            HalError::Fault,
+            "pin already dropped"
+        );
+        // Re-pinning the same VA, then a normal unmap, invalidates the ATC.
+        d.map_va_with_cap(&cap, sid, va, PhysAddr(0), 128).unwrap();
+        assert_eq!(d.iommu.resolve_ats(sid.raw(), va), Ok(PhysAddr(0)));
+        d.unmap_va(&cap, sid, va).unwrap();
+        assert_eq!(d.iommu.len(), 0);
+        assert_eq!(d.iommu.atc_len(), 0, "unmap invalidates the SSID ATC");
+    }
 }
