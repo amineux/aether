@@ -705,6 +705,16 @@ engine shutdown or last-root teardown. Boot pins and physical pages are not
 released automatically; capability/DMA lifetime and hardware quiescence still
 need an explicit root-retirement protocol.
 
+The Rust host `PathABar` enforces the same queue-idle unmap guard on its distinct
+SID. A regression reproduced successful unmap with two matrix jobs queued; the
+guard now preserves their mapping through the final consumed completion. Tests
+also check fault-result consumption, foreign-tenant refusal after retirement,
+and a refused submission leaving the queue idle for a fresh map/unmap. Busy is
+checked before authority, as on SoftNPU; idle calls retain their normal authority
+errors. Public IOMMU-table fault injection can bypass this adapter guard. This is
+host-model serialization, not a PCI guest driver, optional C-device validation,
+per-root teardown or physical DMA-engine shutdown.
+
 ### Unread completion backpressure
 
 The software MMIO ring budgets submitted minus driver-consumed work, rather than

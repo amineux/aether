@@ -196,7 +196,13 @@ fn queued_bias_is_rechecked_after_unmap_and_wrong_sid_is_preserved() {
     let cap = Capability::new(CapKind::Memory, CapRights::MEM_FULL, 1, TenantId(1));
     let bias = dev.translate(PhysAddr(192)).unwrap();
     dev.submit(&job).unwrap();
-    dev.unmap_with_cap(&cap, bias).unwrap();
+    assert_eq!(dev.unmap_with_cap(&cap, bias), Err(aether_hal::HalError::Busy));
+    assert_eq!(dev.translate(PhysAddr(192)), Some(bias));
+    // Bypass the adapter only to inject a stale queued operand. Production
+    // unmap now holds pins until poll; service must still revalidate tables.
+    dev.iommu
+        .unmap_stream(&cap, dev.stream_id().raw(), bias)
+        .unwrap();
     assert_eq!(dev.service().unwrap().status, -2);
     assert_eq!(dev.poll().unwrap().status, -2);
     assert_eq!(dev.mem.reads.get(), 0);

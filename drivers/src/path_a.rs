@@ -97,8 +97,12 @@ impl<M: DmaView> PathABar<M> {
 
     /// Tenant-checked unmap on the path-A SID (Memory+MAP). Another
     /// tenant's pin is refused (`MapError::CrossTenant` → `HalError::Fault`)
-    /// and left mapped.
+    /// and left mapped. All pins remain held while the software queue has
+    /// submitted or unconsumed work (`HalError::Busy`), including fault results.
     pub fn unmap_with_cap(&mut self, cap: &Capability, iova: PhysAddr) -> Result<(), HalError> {
+        if !self.mmio.queue_idle() {
+            return Err(HalError::Busy);
+        }
         self.iommu
             .unmap_stream(cap, self.sid.raw(), iova)
             .map(|_| ())
@@ -522,6 +526,60 @@ mod tests {
             None,
             "the caller's path-B stream id is overwritten, not honoured"
         );
+    }
+
+    #[test]
+    fn pins_remain_live_until_every_completion_is_consumed() {
+        let mut backing = [0u8; 256];
+        let mut d = path_a_dev(&mut backing);
+        d.probe().unwrap();
+        let cap = mem_cap();
+        d.bind_stream(&cap).unwrap();
+        let iova = d.map_with_cap(&cap, MapRequest::pin(PhysAddr(0), 256)).unwrap();
+        let job = AccelJobDesc::matmul_i32(2, 2, 2, PhysAddr(0), PhysAddr(16), PhysAddr(32), 1);
+        d.submit(&job).unwrap();
+        d.submit(&job).unwrap();
+        assert_eq!(d.unmap_with_cap(&cap, iova), Err(HalError::Busy));
+        assert_eq!(d.translate(PhysAddr(0)), Some(iova));
+        assert_eq!(d.service().unwrap().status, 0);
+        assert_eq!(d.poll().unwrap().status, 0);
+        // The first consumed completion cannot release the second queued job's pin.
+        assert_eq!(d.unmap_with_cap(&cap, iova), Err(HalError::Busy));
+        assert_eq!(d.service().unwrap().status, 0);
+        // Device completion alone is insufficient: the used entry is still live.
+        assert_eq!(d.unmap_with_cap(&cap, iova), Err(HalError::Busy));
+        assert_eq!(d.poll().unwrap().status, 0);
+        assert!(d.mmio.queue_idle());
+        let foreign = Capability::new(CapKind::Memory, CapRights::MEM_FULL, 2, TenantId(2))
+            .with_generation(1);
+        assert_eq!(d.unmap_with_cap(&foreign, iova), Err(HalError::Fault));
+        assert_eq!(d.translate(PhysAddr(0)), Some(iova));
+        assert_eq!(d.unmap_with_cap(&cap, iova), Ok(()));
+        assert_eq!(d.translate(PhysAddr(0)), None);
+        assert!(d.iommu.is_empty());
+    }
+
+    #[test]
+    fn dma_fault_completion_keeps_pins_until_poll_then_allows_retry() {
+        let mut backing = [0u8; 256];
+        let mut d = path_a_dev(&mut backing);
+        d.probe().unwrap();
+        let cap = mem_cap();
+        d.bind_stream(&cap).unwrap();
+        let iova = d.map_with_cap(&cap, MapRequest::pin(PhysAddr(0), 256)).unwrap();
+        let job = AccelJobDesc::matmul_i32(2, 2, 2, PhysAddr(0), PhysAddr(16), PhysAddr(32), 1);
+        d.submit(&job).unwrap();
+        d.inject_dma_sid(StreamId::from_raw(DEFAULT_STREAM));
+        assert_eq!(d.service().unwrap().status, -2);
+        assert_eq!(d.unmap_with_cap(&cap, iova), Err(HalError::Busy));
+        assert_eq!(d.translate(PhysAddr(0)), Some(iova));
+        assert_eq!(d.poll().unwrap().status, -2);
+        assert_eq!(d.unmap_with_cap(&cap, iova), Ok(()));
+        assert_eq!(d.submit(&job), Err(HalError::Fault));
+        assert!(d.mmio.queue_idle());
+        // Refusal did not enqueue work; a fresh mapping can be retired normally.
+        let next = d.map_with_cap(&cap, MapRequest::pin(PhysAddr(0), 256)).unwrap();
+        assert_eq!(d.unmap_with_cap(&cap, next), Ok(()));
     }
 
     #[test]
