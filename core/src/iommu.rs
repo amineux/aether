@@ -773,10 +773,7 @@ impl IommuMap {
         va: PhysAddr,
     ) -> Result<MappedRegion, MapError> {
         Self::check_cap(cap)?;
-        let pos = match self.regions.iter().position(|r| {
-            r.as_ref()
-                .is_some_and(|x| Self::offset_in(x, va, true).is_some())
-        }) {
+        let pos = match self.pin_pos_for_stream_unmap(sid.raw(), va) {
             Some(p) => p,
             None => return Err(MapError::NotMapped),
         };
@@ -1753,7 +1750,8 @@ impl IommuMap {
     /// Unmap an IOVA only if it belongs to `stream_id` **and** to the
     /// tenant of `cap` (Memory+MAP).
     ///
-    /// Tenant is checked first: another tenant's pin is
+    /// Select the pin on the requested stream first: SVA streams may share
+    /// virtual addresses. Tenant is then checked first: another tenant's pin is
     /// [`MapError::CrossTenant`] whatever `stream_id` says (so a caller
     /// that knows A's raw SID + IOVA still cannot drop A's pin). For the
     /// owning tenant a wrong `stream_id` is [`MapError::WrongStream`].
@@ -1765,7 +1763,9 @@ impl IommuMap {
         iova: PhysAddr,
     ) -> Result<MappedRegion, MapError> {
         Self::check_cap(cap)?;
-        let pos = self.pin_pos_at_iova(iova).ok_or(MapError::NotMapped)?;
+        let pos = self
+            .pin_pos_for_stream_unmap(stream_id, iova)
+            .ok_or(MapError::NotMapped)?;
         let r = self.regions[pos].as_ref().unwrap();
         if r.tenant != cap.tenant {
             return Err(MapError::CrossTenant);
@@ -1799,6 +1799,16 @@ impl IommuMap {
             r.as_ref()
                 .is_some_and(|x| Self::offset_in(x, iova, true).is_some())
         })
+    }
+
+    fn pin_pos_for_stream_unmap(&self, stream_id: u32, iova: PhysAddr) -> Option<usize> {
+        // Keep existing CrossTenant/WrongStream diagnostics when only a pin
+        // on another stream covers this address; callers still check authority.
+        self.regions.iter().position(|r| {
+            r.as_ref().is_some_and(|x| {
+                x.stream_id == stream_id && Self::offset_in(x, iova, true).is_some()
+            })
+        }).or_else(|| self.pin_pos_at_iova(iova))
     }
 
     fn drop_pin_tables(&mut self, region: &MappedRegion) {
@@ -2552,6 +2562,69 @@ mod tests {
 
     fn mem_cap(obj: u32, rights: u16, tenant: TenantId) -> Capability {
         Capability::new(CapKind::Memory, CapRights(rights), obj, tenant).with_generation(1)
+    }
+
+    #[test]
+    fn sva_unmap_selects_stream_before_overlapping_virtual_address() {
+        same_va_unmap(false);
+    }
+
+    #[test]
+    fn sva_keep_atc_unmap_selects_stream_before_overlapping_virtual_address() {
+        same_va_unmap(true);
+    }
+
+    fn same_va_unmap(keep_atc: bool) {
+        // Same-tenant SSIDs can share an STE; different tenants use separate STEs.
+        for separate_tenant in [false, true] {
+            let mut iommu = IommuMap::new();
+            let a = mem_cap(1, CapRights::MEM_FULL.0, TenantId(1));
+            let b = mem_cap(2, CapRights::MEM_FULL.0, TenantId(if separate_tenant { 2 } else { 1 }));
+            let sid_a = StreamId::accel(ChipletId(0), TileId(0), 0);
+            let sid_b = StreamId::accel(ChipletId(0), TileId(u16::from(separate_tenant)), 1);
+            let va = PhysAddr(0x4000);
+            iommu.bind_mm(&a, sid_a, MmId(1)).unwrap();
+            iommu.bind_mm(&b, sid_b, MmId(2)).unwrap();
+            let first = iommu.map_va(&a, sid_a, va, PhysAddr(0x1000), 128).unwrap();
+            let second = iommu.map_va(&b, sid_b, va, PhysAddr(0x2000), 128).unwrap();
+            assert_eq!(iommu.resolve_ats(sid_a.raw(), va), Ok(PhysAddr(0x1000)));
+            assert_eq!(iommu.resolve_ats(sid_b.raw(), va), Ok(PhysAddr(0x2000)));
+            let foreign = mem_cap(3, CapRights::MEM_FULL.0, TenantId(3));
+            let refused = if keep_atc {
+                iommu.unmap_va_keep_atc(&foreign, sid_b, va)
+            } else {
+                iommu.unmap_va(&foreign, sid_b, va)
+            };
+            assert_eq!(refused, Err(MapError::CrossTenant));
+            if separate_tenant {
+                assert_eq!(iommu.unmap_va(&a, sid_b, va), Err(MapError::CrossTenant));
+            }
+            assert_eq!(iommu.len(), 2);
+            assert_eq!(iommu.atc_len(), 2);
+            // An interior VA still names the entire pin, within the specified SID.
+            let interior = PhysAddr(va.0 + 8);
+            let result = if keep_atc {
+                iommu.unmap_va_keep_atc(&b, sid_b, interior)
+            } else {
+                iommu.unmap_va(&b, sid_b, interior)
+            };
+            assert_eq!(result, Ok(second));
+            assert_eq!(iommu.len(), 1);
+            assert_eq!(iommu.walk(sid_a, va).unwrap().pa, PhysAddr(0x1000));
+            assert_eq!(iommu.walk(sid_b, va), Err(MapError::NotMapped));
+            assert_eq!(iommu.resolve_ats(sid_a.raw(), va), Ok(PhysAddr(0x1000)));
+            if keep_atc {
+                assert_eq!(iommu.resolve_ats(sid_b.raw(), va), Ok(PhysAddr(0x2000)));
+                assert_eq!(iommu.invalidate(InvCmd::CfgCd { sid: sid_b }), Ok(1));
+            }
+            assert_eq!(iommu.resolve_ats(sid_b.raw(), va), Err(MapError::NotMapped));
+            assert_eq!(iommu.unmap_va(&foreign, sid_a, va), Err(MapError::CrossTenant));
+            assert_eq!(iommu.unmap_va(&a, sid_b, va), Err(MapError::WrongStream));
+            assert_eq!(iommu.len(), 1);
+            assert_eq!(iommu.unmap_va(&a, sid_a, va), Ok(first));
+            assert!(iommu.is_empty());
+            assert_eq!(iommu.atc_len(), 0);
+        }
     }
 
     #[test]
