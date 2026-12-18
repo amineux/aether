@@ -200,6 +200,16 @@ invalidate is a stale translate. Linux SVA / PASID inspiration. It
 is **not** ARM SVA, **not** PCIe PASID/PRI, **not** CUDA UVA, and
 **not** zero-copy SVA without invalidate. No new syscall.
 
+Stream-qualified SVA unmap selects the pin on the requested full SID before
+checking its owning tenant. Two process contexts may use the same VA; a pin
+inserted earlier on another SID must not shadow the requested mapping. Normal
+unmap invalidates only the selected SID's ATC; the explicit keep-ATC fault path
+selects the same pin but preserves its stale translation until invalidation.
+Other streams' mappings and cached translations remain live. CrossTenant and
+WrongStream refusals remain unchanged when no matching stream pin exists.
+The stream-less unmap API is unchanged. These are software-table checks, not
+hardware PASID isolation or per-root retirement.
+
 OperatorInject (`core/src/opinject.rs`) is a Soft-CP resident worker
 plus a versioned function table (`memcpy` / `saxpy`, hot-add `scale`).
 GPUOS / Mirage MPK are inspiration only. It is **not** NVRTC, CUDA, a

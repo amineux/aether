@@ -794,6 +794,14 @@ TLB for that PASID. Soft SMMU borrows that *shape* on a software CD
 (`MmId` on the SSID). The PASID *is* the software SSID on that
 AccelDevice's `IommuMap`.
 
+Multiple bound SVA contexts may pin the same process VA. `unmap_va` and its
+explicit `unmap_va_keep_atc` fault-injection variant select by full SID plus
+address before checking tenant authority, including interior addresses. A pin
+on an earlier-inserted SID does not shadow another context's mapping. Normal
+unmap removes only the selected context's pin/cache; keep-ATC retains only its
+stale cache behavior. The other context stays usable. The stream-less unmap
+API and hardware/last-root teardown are unchanged.
+
 **This is not:**
 
 - ARM SVA, PCIe PASID/PRI, or a hardware ATS/PRI implementation.
