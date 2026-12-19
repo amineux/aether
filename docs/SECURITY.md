@@ -758,3 +758,15 @@ They exercise the actual Rust queue near u32::MAX without billions of warmup
 jobs. Existing golden wire/trace and pin-retirement gates remain. This does not
 add a hardware DMA-quiescence or root-reclamation protocol, validate arbitrary
 corrupted cursor states, or change the optional C QEMU-device implementation.
+
+### Optional kernel heap bounds
+
+The optional 64 KiB kernel bump heap normalizes alignment to at least 16 bytes,
+then refuses non-power-of-two alignment, rounding overflow and out-of-capacity
+requests without changing its cursor. A regression using the actual allocator
+reproduced debug overflow and optimized-build accounting loss for an extreme
+invalid alignment. Host coverage checks refusal/retry, payload canaries,
+alignment padding, disjoint returned ranges and exact-capacity exhaustion.
+The heap still has no free; `init` is a whole-heap reset and callers must not
+retain live allocations across it. This is internal allocator correctness,
+not per-root reclamation or a demonstrated userspace exploit.

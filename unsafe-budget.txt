@@ -3,9 +3,10 @@
 # Comments and string literals are not counted. Any change in a count,
 # or a new file with `unsafe`, must come with an edit to this file.
 # Regenerate: AETHER_UNSAFE_BUDGET_WRITE=1 cargo test -p aether-core --test unsafe_budget
-# files=34 total=251
+# files=35 total=264
    2 drivers/src/mmio.rs
    4 drivers/src/softnpu.rs
+  13 drivers/tests/kernel_heap.rs
    1 kernel/src/arch/aarch64/idt.rs
    3 kernel/src/arch/aarch64/mod.rs
    2 kernel/src/arch/aarch64/serial.rs
