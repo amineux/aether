@@ -24,6 +24,41 @@ use aether_core::types::PhysAddr;
 fn first_fit_covers_word_edges_capacity_holes_reservations_and_reuse() {
     const BASE: u64 = 0x1000;
     const PAGE: u64 = 4096;
+    // A top-of-address-space fragment has no complete frame. Once clipped
+    // outside the bitmap it must not wrap to zero and free reserved holes.
+    frame::init_from_regions(&[
+        PhysRegion::new(BASE, BASE + PAGE).unwrap(),
+        PhysRegion::new(u64::MAX - 7, u64::MAX).unwrap(),
+    ]);
+    assert_eq!(frame::alloc(), Some(PhysAddr(BASE)));
+    assert_eq!(frame::alloc(), None, "clipped high fragment released holes");
+    assert_eq!(frame::used(), frame::nframes());
+
+    frame::init(u64::MAX - 7, u64::MAX);
+    assert_eq!((frame::nframes(), frame::used()), (0, 0));
+    assert_eq!(frame::alloc(), None);
+
+    // The highest complete frame remains usable; the trailing partial page
+    // does not become a second allocation. This is allocator arithmetic only.
+    let high = u64::MAX - 2 * PAGE + 1;
+    frame::init(high, u64::MAX);
+    assert_eq!(frame::nframes(), 1);
+    assert_eq!(frame::alloc(), Some(PhysAddr(high)));
+    assert_eq!(frame::alloc(), None);
+    frame::free(PhysAddr(high));
+    assert_eq!(frame::alloc(), Some(PhysAddr(high)));
+
+    // Public region fields can also describe empty/reversed input. Neither
+    // may release any clipped hole or erase a valid low usable frame.
+    frame::init_from_regions(&[
+        PhysRegion::new(BASE, BASE + PAGE).unwrap(),
+        PhysRegion { start: u64::MAX - 7, end: BASE },
+        PhysRegion { start: u64::MAX, end: u64::MAX },
+    ]);
+    assert_eq!(frame::nframes(), 1);
+    assert_eq!(frame::alloc(), Some(PhysAddr(BASE)));
+    assert_eq!(frame::alloc(), None);
+
     for count in [
         0,
         1,

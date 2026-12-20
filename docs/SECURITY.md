@@ -770,3 +770,16 @@ alignment padding, disjoint returned ranges and exact-capacity exhaustion.
 The heap still has no free; `init` is a whole-heap reset and callers must not
 retain live allocations across it. This is internal allocator correctness,
 not per-root reclamation or a demonstrated userspace exploit.
+
+### Frame initialization clips before rounding
+
+The bitmap allocator discards empty/reversed intersections before rounding a
+region's start. A fragment near u64::MAX outside the managed bitmap cannot wrap
+into low RAM and release reserved holes. If the initial lowest address cannot
+round up to a representable 4 KiB boundary, initialization leaves an empty pool.
+The actual-allocator host regression reproduced both a debug rounding panic and
+an optimized allocation of a reserved low hole before this fix; it also checks
+a highest complete frame, partial tails, malformed region entries and recovery.
+This guards the internal initialization API. Boot map parsers still enforce
+their existing identity-window limits; no high-physical-memory support,
+physical-hardware validation or root reclamation is claimed.
