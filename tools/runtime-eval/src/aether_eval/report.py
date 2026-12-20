@@ -7,8 +7,28 @@ def render(result, output):
     esc = lambda x: html.escape(str(x), quote=True)
     status = 'CHECKS PASSED' if result.get('complete') is True and result.get('passed') is True else 'NEEDS ATTENTION'
     rows = ''
+    deadlines = []
     for name, entry in result.get('summary', {}).items():
         rows += f'<tr><td>{esc(name)}</td><td>{entry["solo"]["p95_ms"]:.3f}</td><td>{entry["shared"]["p95_ms"]:.3f}</td><td>{entry["p95_slowdown"]:.2f}×</td><td>{esc(entry["latency_gate"]["status"])}</td></tr>'
+        if 'deadline_ms' in entry:
+            misses = entry['deadline_misses']
+            solo, shared = entry['solo']['count'], entry['shared']['count']
+            delta = 100 * (misses['shared'] / shared - misses['solo'] / solo)
+            deadlines.append(
+                f'<tr><td>{esc(name)}</td><td>{esc(entry["deadline_ms"])} ms</td>'
+                f'<td>{misses["solo"]}/{solo}</td><td>{misses["shared"]}/{shared}</td>'
+                f'<td>{delta:+.2f} pp</td></tr>'
+            )
+    deadline_section = ''
+    if deadlines:
+        deadline_section = (
+            '<h2>Deadline misses</h2><p>Calls strictly over the deadline, out of all measured calls. '
+            'Change is shared minus solo miss rate in percentage points (pp). '
+            'Only workloads with deadlines appear. These observations do not affect the gate.</p>'
+            '<div style="overflow-x:auto"><table><tr><th>Workload</th><th>Deadline</th>'
+            '<th>Solo misses</th><th>Shared misses</th><th>Change</th></tr>'
+            + ''.join(deadlines) + '</table></div>'
+        )
     checks = ''.join(f'<li>{esc(c["workload"])} / {esc(c["check"])}: {"PASS" if c["passed"] else "FAIL"}</li>' for c in result.get('checks', []))
     limits = ''.join(f'<li>{esc(x)}</li>' for x in result.get('limitations', []))
     error = f'<p>{esc(result["error"])}</p>' if result.get('error') else ''
@@ -19,6 +39,7 @@ def render(result, output):
 <div class="box"><strong>{status}</strong>{error}<p>Real IREE execution. A passed run means correctness and requested latency gates passed; it is not proof of speed superiority or hardware isolation.</p></div>
 <h2>Invocation latency</h2><p>p95 in milliseconds, nearest-rank percentile. Shared / solo ratios above 1 indicate slower observed shared execution. Compare repeated rounds and raw samples before drawing conclusions.</p>
 <div style="overflow-x:auto"><table><tr><th>Workload</th><th>Solo p95</th><th>Shared p95</th><th>Ratio</th><th>Optional gate</th></tr>{rows}</table></div>
+{deadline_section}
 <h2>Runtime checks</h2><ul>{checks}</ul><h2>Scope and limitations</h2><ul>{limits}</ul>
 <p><strong>Hardware isolation: unsupported. Aether kernel policy enforcement: unsupported.</strong></p>
 <h2>Inspect and replay</h2><p><a href="result.json">Result and environment</a> · <a href="scenario.json">Scenario</a> · <a href="samples.json">Raw samples</a> · <a href="artifacts.json">Artifact hashes</a> · <a href="worker.stderr.log">Diagnostics</a></p>
