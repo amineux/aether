@@ -59,7 +59,11 @@ pub fn init_from_regions(regions: &[PhysRegion]) {
         reset_empty(&mut a);
         return;
     }
-    let start = (lo + FRAME - 1) & !(FRAME - 1);
+    let Some(rounded) = lo.checked_add(FRAME - 1) else {
+        reset_empty(&mut a);
+        return;
+    };
+    let start = rounded & !(FRAME - 1);
     let end = hi & !(FRAME - 1);
     if end <= start {
         reset_empty(&mut a);
@@ -75,6 +79,11 @@ pub fn init_from_regions(regions: &[PhysRegion]) {
     for r in regions {
         let rs = r.start.max(start);
         let re = r.end.min(span_end);
+        // A region outside the bitmap (or reversed) has no intersection.
+        // Reject it before rounding: a high address could wrap to low RAM.
+        if rs >= re {
+            continue;
+        }
         let mut addr = (rs + FRAME - 1) & !(FRAME - 1);
         let re = re & !(FRAME - 1);
         while addr < re {
