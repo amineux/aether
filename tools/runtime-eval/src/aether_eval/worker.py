@@ -75,6 +75,12 @@ def summarize(scenario, samples):
         if 'deadline_ms' in job:
             values['deadline_ms'] = job['deadline_ms']
             values['deadline_misses'] = {p: sum(v > job['deadline_ms'] for v in vals) for p, vals in phases.items()}
+            rate = values['deadline_misses']['shared'] / values['shared']['count']
+            maximum = job.get('max_deadline_miss_rate')
+            values['deadline_gate'] = {
+                'status': 'not_requested' if maximum is None else ('passed' if rate <= maximum else 'failed'),
+                'max_deadline_miss_rate': maximum, 'shared_miss_rate': rate,
+            }
         threshold = scenario.get('max_p95_slowdown')
         values['latency_gate'] = {'status': 'not_requested' if threshold is None else
                                   ('passed' if values['p95_slowdown'] <= threshold else 'failed'),
@@ -144,7 +150,9 @@ def execute(output, replay=False):
                         samples.extend(future.result())
             write_json(output / 'samples.json', samples)
     summary = summarize(scenario, samples)
-    passed = all(c['passed'] for c in checks) and all(v['latency_gate']['status'] != 'failed' for v in summary.values())
+    passed = all(c['passed'] for c in checks) and all(
+        v['latency_gate']['status'] != 'failed' and v.get('deadline_gate', {}).get('status') != 'failed'
+        for v in summary.values())
     result = {'schema': 'aether-runtime-eval/v1', 'complete': True, 'passed': passed,
               'adapter': 'iree-cpu', 'environment': environment(), 'phase_order': orders,
               'checks': checks, 'summary': summary, 'limitations': LIMITS,
