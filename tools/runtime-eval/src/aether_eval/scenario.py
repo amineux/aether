@@ -50,7 +50,7 @@ def validate(data):
         raise ValueError('Exactly two workloads are required')
     names = set()
     for job in jobs:
-        if not isinstance(job, dict) or set(job) - {'name', 'operation', 'shape', 'deadline_ms'}:
+        if not isinstance(job, dict) or set(job) - {'name', 'operation', 'shape', 'deadline_ms', 'max_deadline_miss_rate'}:
             raise ValueError('Invalid workload fields')
         name = job.get('name')
         if not isinstance(name, str) or not re.fullmatch(r'[a-z][a-z0-9-]{0,39}', name) or name in names:
@@ -65,4 +65,8 @@ def validate(data):
             raise ValueError('Dimensions must be integers between 2 and 1024')
         if 'deadline_ms' in job:
             positive(job['deadline_ms'], 'deadline_ms')
+        if 'max_deadline_miss_rate' in job:
+            rate = job['max_deadline_miss_rate']
+            if 'deadline_ms' not in job or type(rate) not in (int, float) or not 0 <= rate <= 1 or not math.isfinite(rate):
+                raise ValueError('max_deadline_miss_rate requires deadline_ms and a finite rate in [0, 1]')
     return data

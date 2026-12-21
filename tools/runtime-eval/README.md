@@ -56,13 +56,24 @@ Edit the JSON created by `init`:
 | `warmup` | Unmeasured calls before each batch (0–100) |
 | `timeout_seconds` | Whole worker deadline, including compilation (1–3600) |
 | `workloads[].shape` | `[height,width]` for normalize; `[m,k,n]` for matmul (2–1024 per dimension) |
-| `workloads[].deadline_ms` | Optional threshold for reporting deadline misses; descriptive, not a pass/fail gate |
+| `workloads[].deadline_ms` | Optional threshold for reporting deadline misses; descriptive unless a miss-rate gate is requested |
+| `workloads[].max_deadline_miss_rate` | Optional gate on this workload's shared miss fraction, in [0,1]; requires `deadline_ms` |
 | `max_p95_slowdown` | Optional CI gate on shared p95 / solo p95 for both workloads |
 
 Default: 10 samples × 3 rounds × 2 phases × 2 workloads = 120 measured calls.
 No performance gate is enabled by default. Adding `"max_p95_slowdown": 2.0`
 requires both observed ratios to be at most 2.0. Set thresholds from repeated
 measurements on a controlled runner; shared CI timing is noisy.
+
+For a workload with `"deadline_ms": 20`, adding `"max_deadline_miss_rate": 0.05`
+requires at most 5% of its measured shared calls to take strictly more than
+20 ms. Equality meets the deadline. The limit is inclusive; 0 requires zero
+observed misses and 1 permits all observed calls to miss. Counts aggregate all
+configured rounds; solo misses remain a comparison, not part of this gate.
+The JSON summary and HTML report label the gate as passed, failed or not_requested.
+A failed requested gate makes a complete run exit 1 and is retained on replay.
+It evaluates the recorded experiment, not future latency or a hard real-time
+guarantee, and supplies no Aether kernel policy enforcement.
 
 Unknown fields, duplicate keys, unsupported operations, unbounded sizes and
 non-finite numeric values are rejected. JSON cannot specify shell commands.
@@ -121,8 +132,10 @@ production readiness, a security certification, or superiority to other runtimes
 AETHER_IREE_TEST=1 python -m unittest discover -s tools/runtime-eval/tests -v
 ```
 
-The integration test actually compiles, runs, checks, replays and exercises a
-failing latency gate. CI installs the adapter and always enables this test.
+The integration tests actually compile, run, check, replay and exercise failing
+p95 and deadline-miss gates. A failed deadline gate stays failed on replay;
+an inclusive limit of 1 permits all observed misses. CI installs the adapter
+and always enables these tests.
 Unit tests also cover malformed scenarios, tampered artifacts, missing samples,
 timeouts and output preservation. No GPU hardware is needed.
 

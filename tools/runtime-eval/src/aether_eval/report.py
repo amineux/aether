@@ -14,19 +14,25 @@ def render(result, output):
             misses = entry['deadline_misses']
             solo, shared = entry['solo']['count'], entry['shared']['count']
             delta = 100 * (misses['shared'] / shared - misses['solo'] / solo)
+            gate = entry.get('deadline_gate', {})
+            limit = gate.get('max_deadline_miss_rate')
+            gate_label = gate.get('status', 'not_requested')
+            if limit is not None:
+                gate_label += f' (≤ {100 * limit:g}%)'
             deadlines.append(
                 f'<tr><td>{esc(name)}</td><td>{esc(entry["deadline_ms"])} ms</td>'
                 f'<td>{misses["solo"]}/{solo}</td><td>{misses["shared"]}/{shared}</td>'
-                f'<td>{delta:+.2f} pp</td></tr>'
+                f'<td>{delta:+.2f} pp</td><td>{esc(gate_label)}</td></tr>'
             )
     deadline_section = ''
     if deadlines:
         deadline_section = (
             '<h2>Deadline misses</h2><p>Calls strictly over the deadline, out of all measured calls. '
             'Change is shared minus solo miss rate in percentage points (pp). '
-            'Only workloads with deadlines appear. These observations do not affect the gate.</p>'
+            'Only workloads with deadlines appear. An optional gate bounds the observed shared miss rate; '
+            'without a requested limit, misses remain descriptive. This is not a real-time guarantee.</p>'
             '<div style="overflow-x:auto"><table><tr><th>Workload</th><th>Deadline</th>'
-            '<th>Solo misses</th><th>Shared misses</th><th>Change</th></tr>'
+            '<th>Solo misses</th><th>Shared misses</th><th>Change</th><th>Optional shared gate</th></tr>'
             + ''.join(deadlines) + '</table></div>'
         )
     checks = ''.join(f'<li>{esc(c["workload"])} / {esc(c["check"])}: {"PASS" if c["passed"] else "FAIL"}</li>' for c in result.get('checks', []))
@@ -36,7 +42,7 @@ def render(result, output):
 <meta name="viewport" content="width=device-width,initial-scale=1"><title>Aether runtime evaluation</title>
 <style>body{{font:16px/1.6 system-ui;background:#0d1420;color:#e6ecf5;margin:0}}main{{max-width:1000px;margin:auto;padding:40px 24px}}a{{color:#8edcdb}}h1{{font-size:42px}}td,th{{padding:12px;border-bottom:1px solid #3c5068;text-align:left}}.box{{border:1px solid #3c5068;border-radius:12px;padding:20px;margin:24px 0}}table{{width:100%}}@media print{{body{{background:white;color:black}}}}</style>
 <main><p>AETHER / EXTERNAL RUNTIME EVALUATION</p><h1>Two workloads. One CPU device.</h1>
-<div class="box"><strong>{status}</strong>{error}<p>Real IREE execution. A passed run means correctness and requested latency gates passed; it is not proof of speed superiority or hardware isolation.</p></div>
+<div class="box"><strong>{status}</strong>{error}<p>Real IREE execution. A passed run means correctness and requested latency/deadline gates passed; it is not proof of speed superiority, future deadline compliance or hardware isolation.</p></div>
 <h2>Invocation latency</h2><p>p95 in milliseconds, nearest-rank percentile. Shared / solo ratios above 1 indicate slower observed shared execution. Compare repeated rounds and raw samples before drawing conclusions.</p>
 <div style="overflow-x:auto"><table><tr><th>Workload</th><th>Solo p95</th><th>Shared p95</th><th>Ratio</th><th>Optional gate</th></tr>{rows}</table></div>
 {deadline_section}
