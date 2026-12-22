@@ -89,6 +89,29 @@ def summarize(scenario, samples):
     return summary
 
 
+def measure_batch(session, job, scenario, phase, round_number, barrier=None):
+    """Time invocations without overlapping either caller's reference checks."""
+    for _ in range(scenario['warmup']):
+        if not session.correct(session.invoke()):
+            raise ValueError(f'Warmup correctness failed: {job["name"]}')
+    local = []
+    for sample in range(scenario['samples']):
+        if barrier:
+            barrier.wait(timeout=min(30, scenario['timeout_seconds']))
+        start = time.perf_counter_ns()
+        result = session.invoke()
+        elapsed = (time.perf_counter_ns() - start) / 1e6
+        if barrier:
+            # Both timed calls must finish before either NumPy reference
+            # check runs. The wait itself stays outside the latency clock.
+            barrier.wait(timeout=min(30, scenario['timeout_seconds']))
+        if not session.correct(result):
+            raise ValueError(f'Measured correctness failed: {job["name"]}')
+        local.append({'workload': job['name'], 'phase': phase, 'round': round_number,
+                      'sample': sample, 'latency_ms': elapsed})
+    return local
+
+
 def execute(output, replay=False):
     from .iree_cpu import Session, make_config, prepare
     scenario = validate(read_json(output / 'scenario.json'))
@@ -113,23 +136,6 @@ def execute(output, replay=False):
         checks.append({'workload': job['name'], 'check': 'invalid_shape_rejected', **refusal})
         checks.append({'workload': job['name'], 'check': 'valid_request_after_rejection', 'passed': session.correct(session.invoke())})
     samples = []
-    def batch(index, phase, round_number, barrier=None):
-        session, job = sessions[index], jobs[index]
-        for _ in range(scenario['warmup']):
-            if not session.correct(session.invoke()):
-                raise ValueError(f'Warmup correctness failed: {job["name"]}')
-        local = []
-        for sample in range(scenario['samples']):
-            if barrier:
-                barrier.wait(timeout=min(30, scenario['timeout_seconds']))
-            start = time.perf_counter_ns()
-            result = session.invoke()
-            elapsed = (time.perf_counter_ns() - start) / 1e6
-            if not session.correct(result):
-                raise ValueError(f'Measured correctness failed: {job["name"]}')
-            local.append({'workload': job['name'], 'phase': phase, 'round': round_number,
-                          'sample': sample, 'latency_ms': elapsed})
-        return local
     rng = random.Random(scenario['seed'])
     orders = []
     for round_number in range(scenario['rounds']):
@@ -141,11 +147,11 @@ def execute(output, replay=False):
                 indexes = [0, 1]
                 rng.shuffle(indexes)
                 for index in indexes:
-                    samples.extend(batch(index, phase, round_number))
+                    samples.extend(measure_batch(sessions[index], jobs[index], scenario, phase, round_number))
             else:
                 barrier = threading.Barrier(2)
                 with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
-                    futures = [pool.submit(batch, i, phase, round_number, barrier) for i in (0, 1)]
+                    futures = [pool.submit(measure_batch, sessions[i], jobs[i], scenario, phase, round_number, barrier) for i in (0, 1)]
                     for future in futures:
                         samples.extend(future.result())
             write_json(output / 'samples.json', samples)

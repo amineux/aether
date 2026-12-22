@@ -82,14 +82,20 @@ non-finite numeric values are rejected. JSON cannot specify shell commands.
 
 One IREE `local-task` device is shared by two separate runtime contexts in one
 process. Solo batches invoke one workload at a time; shared batches use two host
-threads synchronized before each measured request. This evaluates concurrent
+threads synchronized before each measured request and after both timed calls
+finish, before either reference check. This evaluates concurrent
 submissions, not isolation between processes or proof of simultaneous execution.
 
 The monotonic clock spans invocation through output materialization on the host.
 It includes input/output transfers and Python/runtime call overhead. Compilation,
-loading, warmup and NumPy correctness checking are excluded. Nearest-rank p95,
-mean, minimum, maximum, counts and per-round ratios are recorded with all raw
-samples. CPU resources are not reserved; power state and other host workloads
+loading, warmup and NumPy correctness checking are excluded.
+Post-invocation synchronization waits are also excluded. A faster workload waits
+for its peer before checking its output, so its checker cannot add CPU load to
+the peer's timed invocation. These are paired requests, not independent streams
+or a sustained-throughput measurement.
+
+Nearest-rank p95, mean, minimum, maximum, counts and per-round ratios are recorded
+with all raw samples. CPU resources are not reserved; power state and other host workloads
 can affect the result. It is not a hardware throughput benchmark.
 
 Summaries require exactly one measurement for each workload, phase, round and
