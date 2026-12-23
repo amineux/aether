@@ -27,6 +27,15 @@ TypedWindow { base, len, kind: Hbm | CxlMemStub | Dram, sid }
 `CxlMemStub` maps to the existing typed place `MemorySpace::CxlRegion`.
 Coherent remote load is still refused without `UNIFIED`.
 
+`unmap_window(cap, sid, iova)` selects the pin on `sid` before checking
+its owning tenant. SVA streams may reuse the same numeric address, including
+an address allocated to a typed window on another stream. An interior address
+still names the whole selected pin. Removal and ATC invalidation affect that
+stream; other streams' mappings remain live. The helper uses the shared
+`unmap_stream` path: a foreign pin returns `CrossTenant`, including when the
+fallback pin also has the wrong SID; an owned pin on the wrong SID returns
+`WrongStream`. Refusals preserve all pins and cached translations.
+
 ## What this is not
 
 - Not a CXL.mem Host-managed Device Memory decoder
