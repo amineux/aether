@@ -139,23 +139,16 @@ impl IommuMap {
 
     /// Unmap a window IOVA on `sid`. Wrong SID is `WrongStream`; wrong
     /// tenant is `CrossTenant`. Memory+MAP is required.
+    /// Select the requested stream before checking ownership: an SVA pin on
+    /// another stream may cover the same numeric address. Like `unmap_stream`,
+    /// a foreign owner takes precedence over a wrong SID on the fallback pin.
     pub fn unmap_window(
         &mut self,
         cap: &Capability,
         sid: StreamId,
         iova: PhysAddr,
     ) -> Result<MappedRegion, MapError> {
-        Self::check_cap(cap)?;
-        let Some(r) = self.region_at_iova(iova) else {
-            return Err(MapError::NotMapped);
-        };
-        if r.stream_id != sid.raw() {
-            return Err(MapError::WrongStream);
-        }
-        if r.tenant != cap.tenant {
-            return Err(MapError::CrossTenant);
-        }
-        self.unmap_for(cap, iova)
+        self.unmap_stream(cap, sid.raw(), iova)
     }
 }
 
@@ -322,6 +315,90 @@ mod tests {
         assert_eq!(WindowKind::CxlMemStub.space(), MemorySpace::CxlRegion);
         assert_eq!(WindowKind::Dram.space(), MemorySpace::Host);
         assert!(!WindowKind::CxlMemStub.space().allows_host_load());
+    }
+
+    #[test]
+    fn unmap_window_selects_stream_with_overlapping_sva_addresses() {
+        use crate::iommu::MmId;
+        for separate_tenant in [false, true] {
+            let mut iommu = IommuMap::new();
+            let a = mem_cap(1, TenantId(1));
+            let b = mem_cap(2, TenantId(if separate_tenant { 2 } else { 1 }));
+            let foreign = mem_cap(3, TenantId(3));
+            let sid_a = StreamId::accel(ChipletId(0), TileId(0), 0);
+            let sid_b = StreamId::accel(ChipletId(0), TileId(u16::from(separate_tenant)), 1);
+            let va = PhysAddr(0x4000);
+            iommu.bind_mm(&a, sid_a, MmId(1)).unwrap();
+            iommu.bind_mm(&b, sid_b, MmId(2)).unwrap();
+            let first = iommu.map_va(&a, sid_a, va, PhysAddr(0x1000), 128).unwrap();
+            let second = iommu.map_va(&b, sid_b, va, PhysAddr(0x2000), 128).unwrap();
+            assert_eq!(iommu.resolve_ats(sid_a.raw(), va), Ok(PhysAddr(0x1000)));
+            assert_eq!(iommu.resolve_ats(sid_b.raw(), va), Ok(PhysAddr(0x2000)));
+            assert_eq!(
+                iommu.unmap_window(&foreign, sid_b, va),
+                Err(MapError::CrossTenant)
+            );
+            if separate_tenant {
+                assert_eq!(
+                    iommu.unmap_window(&a, sid_b, va),
+                    Err(MapError::CrossTenant)
+                );
+            }
+            assert_eq!(iommu.len(), 2);
+            assert_eq!(iommu.atc_len(), 2);
+            assert_eq!(
+                iommu.unmap_window(&b, sid_b, PhysAddr(va.0 + 8)),
+                Ok(second)
+            );
+            assert_eq!(iommu.len(), 1);
+            assert_eq!(iommu.walk(sid_a, va).unwrap().pa, PhysAddr(0x1000));
+            assert_eq!(iommu.resolve_ats(sid_a.raw(), va), Ok(PhysAddr(0x1000)));
+            assert_eq!(iommu.walk(sid_b, va), Err(MapError::NotMapped));
+            assert_eq!(iommu.resolve_ats(sid_b.raw(), va), Err(MapError::NotMapped));
+            assert_eq!(
+                iommu.unmap_window(&a, sid_b, va),
+                Err(MapError::WrongStream)
+            );
+            assert_eq!(
+                iommu.unmap_window(&foreign, sid_b, va),
+                Err(MapError::CrossTenant)
+            );
+            assert_eq!(iommu.len(), 1);
+            assert_eq!(iommu.unmap_window(&a, sid_a, va), Ok(first));
+            assert!(iommu.is_empty());
+            assert_eq!(iommu.atc_len(), 0);
+        }
+    }
+
+    #[test]
+    fn unmap_window_selects_typed_pin_after_overlapping_sva_pin() {
+        use crate::iommu::MmId;
+        // Discover the allocator-selected IOVA without relying on its formula.
+        let a = mem_cap(1, TenantId(1));
+        let b = mem_cap(2, TenantId(2));
+        let sid_a = StreamId::accel(ChipletId(0), TileId(0), 0);
+        let sid_b = StreamId::accel(ChipletId(0), TileId(1), 1);
+        let window = win(WindowKind::Hbm, sid_b, b.tenant);
+        let mut probe = IommuMap::new();
+        probe.bind_mm(&a, sid_a, MmId(1)).unwrap();
+        let iova = probe.map_window(&b, window).unwrap().region.iova;
+
+        let mut iommu = IommuMap::new();
+        iommu.bind_mm(&a, sid_a, MmId(1)).unwrap();
+        let first = iommu.map_va(&a, sid_a, iova, PhysAddr(0x1000), 128).unwrap();
+        let typed = iommu.map_window(&b, window).unwrap();
+        assert_eq!(typed.region.iova, iova);
+        assert_eq!(iommu.resolve_ats(sid_a.raw(), iova), Ok(first.guest_pa));
+        assert_eq!(iommu.resolve_ats(sid_b.raw(), iova), Ok(window.base));
+        assert_eq!(
+            iommu.unmap_window(&b, sid_b, PhysAddr(iova.0 + 16)),
+            Ok(typed.region)
+        );
+        assert_eq!(iommu.len(), 1);
+        assert_eq!(iommu.resolve_ats(sid_a.raw(), iova), Ok(first.guest_pa));
+        assert_eq!(iommu.resolve_ats(sid_b.raw(), iova), Err(MapError::NotMapped));
+        assert_eq!(iommu.unmap_window(&a, sid_a, iova), Ok(first));
+        assert!(iommu.is_empty());
     }
 
     #[test]
