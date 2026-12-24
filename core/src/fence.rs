@@ -159,6 +159,9 @@ impl Timeline {
     /// `wait_for` must be a previously issued seq, or `None`. An issued
     /// but not-yet-retired pred is allowed (CP stall). A never-issued
     /// pred is [`PartitionError::FenceNotReady`].
+    /// Sequence exhaustion also returns `FenceNotReady` without changing
+    /// credits or predecessors. `u64::MAX` is reserved as the exhausted next
+    /// sequence; issued IDs never wrap or reuse the zero/no-fence sentinel.
     pub fn submit(
         &mut self,
         profile: &PartitionProfile,
@@ -178,9 +181,10 @@ impl Timeline {
                 return Err(PartitionError::FenceNotReady);
             }
         }
+        let next = self.next.checked_add(1).ok_or(PartitionError::FenceNotReady)?;
         let seq = FenceId(self.next);
         self.preds[self.in_flight as usize] = wait_for.map(|w| w.0);
-        self.next += 1;
+        self.next = next;
         self.in_flight += 1;
         Ok(Fence {
             submitted: true,
@@ -372,6 +376,31 @@ mod tests {
         assert!(ready.completed);
         assert_eq!(t.retired(), 1);
         assert_eq!(t.in_flight(), 0);
+    }
+
+    #[test]
+    fn sequence_exhaustion_preserves_pending_fence_and_credit() {
+        let p = profile(2);
+        let mut t = Timeline::new(PartitionId(1));
+        t.next = u64::MAX - 1;
+        t.retired = u64::MAX - 2;
+        let last = t.submit(&p, Some(FenceId(t.retired))).unwrap();
+        assert_eq!(last.id, FenceId(u64::MAX - 1));
+        let preds = t.preds;
+        assert_eq!(t.submit(&p, Some(last.id)), Err(PartitionError::FenceNotReady));
+        assert_eq!(t.next_seq(), u64::MAX);
+        assert_eq!(t.in_flight(), 1);
+        assert_eq!(t.preds, preds);
+        assert!(t.complete(last.id).unwrap().completed);
+        assert!(t.wait(last.id).unwrap().completed);
+        assert_eq!(t.in_flight(), 0);
+        assert_eq!(t.submit(&p, None), Err(PartitionError::FenceNotReady));
+        assert_eq!(t.retired(), u64::MAX - 1);
+        assert_eq!(t.next_seq(), u64::MAX);
+        assert_eq!(t.in_flight(), 0);
+        assert!(t.preds.iter().all(Option::is_none));
+        assert_eq!(t.wait(FenceId(0)), Err(PartitionError::FenceNotReady));
+        assert_eq!(t.wait(FenceId(u64::MAX)), Err(PartitionError::FenceNotReady));
     }
 
     #[test]

@@ -19,6 +19,10 @@ The host-facing nouns match a PJRT / IREE HAL sketch:
 
 - Admit a job against a **partition** (spatial slice, credits, blast radius).
 - Order submit → wait → complete on a CP-shaped timeline seq.
+  Sequence IDs never wrap: `u64::MAX - 1` is the last issuable ID and
+  `next_seq() == u64::MAX` denotes exhaustion. Further submissions return
+  `FenceNotReady` without changing credits or predecessors; already-issued
+  fences can still complete or time out. Zero remains the no-fence sentinel.
   `timeout` is a software overlay (releases a credit; not a device
   IRQ). `AccelJobDesc.fence_id` / `CpCmd` stay a `u64` seq.
 - Move Memory caps and pin local places.
