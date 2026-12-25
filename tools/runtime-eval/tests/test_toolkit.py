@@ -224,6 +224,13 @@ class RealIreeTests(unittest.TestCase):
             self.assertEqual('unsupported', result['hardware_isolation']['status'])
             self.assertEqual(24, len(read_json(root / 'first/samples.json')))
             call('replay', root / 'first', '--output', root / 'second')
+            for run in ('first', 'second'):
+                overlap = read_json(root / run / 'result.json')['host_overlap']
+                self.assertEqual(6, overlap['pairs'])
+                self.assertEqual([3, 3], list(map(len, overlap['by_round_ns'])))
+                count = sum(ns > 0 for row in overlap['by_round_ns'] for ns in row)
+                self.assertEqual(count, overlap['overlapping_pairs'])
+                self.assertIn(f'{count}/6 pairs had overlapping', (root / run / 'report.html').read_text())
             self.assertTrue(read_json(root / 'second/result.json')['replay'])
             self.assertEqual(read_json(root / 'first/artifacts.json'), read_json(root / 'second/artifacts.json'))
             scenario['max_p95_slowdown'] = 1e-12

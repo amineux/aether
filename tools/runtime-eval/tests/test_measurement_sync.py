@@ -4,10 +4,18 @@ import threading
 import unittest
 from unittest.mock import patch
 
-from aether_eval.worker import measure_batch
+from aether_eval.worker import measure_batch, overlap_ns
 
 
 class MeasurementSyncTests(unittest.TestCase):
+    def test_intersection_handles_serial_touching_partial_and_nested_calls(self):
+        left = [(10, 20)] * 5
+        right = [(1, 8), (20, 25), (15, 25), (12, 14), (9, 21)]
+        self.assertEqual([0, 0, 5, 2, 10], overlap_ns(left, right))
+        self.assertEqual(overlap_ns(left, right), overlap_ns(right, left))
+        with self.assertRaises(ValueError):
+            overlap_ns(left, right[:-1])
+
     def test_waits_and_checks_are_outside_each_latency(self):
         clock = [0]
         waits = []
@@ -26,10 +34,12 @@ class MeasurementSyncTests(unittest.TestCase):
                 clock[0] += 50_000_000
                 return output == 'output'
 
+        windows = []
         with patch('aether_eval.worker.time.perf_counter_ns', side_effect=lambda: clock[0]):
             records = measure_batch(Session(), {'name': 'work'},
                                     {'warmup': 2, 'samples': 3, 'timeout_seconds': 10},
-                                    'shared', 1, Barrier())
+                                    'shared', 1, Barrier(), windows)
+        self.assertEqual([(t, t + 5_000_000) for t in (210_000_000, 465_000_000, 720_000_000)], windows)
         self.assertEqual([5, 5, 5], [record['latency_ms'] for record in records])
         self.assertEqual([10] * 6, waits)
         self.assertEqual([0, 1, 2], [record['sample'] for record in records])
