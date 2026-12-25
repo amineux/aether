@@ -19,6 +19,12 @@ The host-facing nouns match a PJRT / IREE HAL sketch:
 
 - Admit a job against a **partition** (spatial slice, credits, blast radius).
 - Order submit → wait → complete on a CP-shaped timeline seq.
+  Timeout outcomes are retained for the most recent 32 retirements. When a
+  timeout leaves that history, waits at or below its sequence return
+  `FenceNotReady`, including old successes in that prefix. They never infer
+  success from a forgotten failure. Keep returned `Fence` records for permanent
+  outcomes. Successful older waits remain available above that cutoff; credits,
+  retirement order and dependency submission use the watermark as before.
   Sequence IDs never wrap: `u64::MAX - 1` is the last issuable ID and
   `next_seq() == u64::MAX` denotes exhaustion. Further submissions return
   `FenceNotReady` without changing credits or predecessors; already-issued
