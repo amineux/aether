@@ -94,6 +94,14 @@ for its peer before checking its output, so its checker cannot add CPU load to
 the peer's timed invocation. These are paired requests, not independent streams
 or a sustained-throughput measurement.
 
+Check **Shared host timing** before interpreting slowdown. A barrier can release
+both threads and still leave one invocation finished before its peer starts.
+In `result.json`, `host_overlap.by_round_ns[round][sample]` records the duration
+common to both timed host intervals in nanoseconds (zero for touching or
+disjoint intervals). The report counts positive intersections over all shared
+pairs. Even a brief intersection counts; this neither measures device utilization
+nor changes the pass criteria. Replay measures new intervals.
+
 Nearest-rank p95, mean, minimum, maximum, counts and per-round ratios are recorded
 with all raw samples. CPU resources are not reserved; power state and other host workloads
 can affect the result. It is not a hardware throughput benchmark.

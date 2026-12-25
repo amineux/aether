@@ -7,6 +7,14 @@ def render(result, output):
     esc = lambda x: html.escape(str(x), quote=True)
     status = 'CHECKS PASSED' if result.get('complete') is True and result.get('passed') is True else 'NEEDS ATTENTION'
     rows = ''
+    overlap = result.get('host_overlap')
+    overlap_section = ''
+    if overlap:
+        overlap_section = (
+            f'<h2>Shared host timing</h2><p>{esc(overlap["overlapping_pairs"])}/{esc(overlap["pairs"])} '
+            'pairs had overlapping host invocation windows. A shared start barrier does not guarantee '
+            'overlap. This is descriptive only and does not prove simultaneous device execution.</p>'
+        )
     deadlines = []
     for name, entry in result.get('summary', {}).items():
         rows += f'<tr><td>{esc(name)}</td><td>{entry["solo"]["p95_ms"]:.3f}</td><td>{entry["shared"]["p95_ms"]:.3f}</td><td>{entry["p95_slowdown"]:.2f}×</td><td>{esc(entry["latency_gate"]["status"])}</td></tr>'
@@ -45,6 +53,7 @@ def render(result, output):
 <div class="box"><strong>{status}</strong>{error}<p>Real IREE execution. A passed run means correctness and requested latency/deadline gates passed; it is not proof of speed superiority, future deadline compliance or hardware isolation.</p></div>
 <h2>Invocation latency</h2><p>p95 in milliseconds, nearest-rank percentile. Shared / solo ratios above 1 indicate slower observed shared execution. Compare repeated rounds and raw samples before drawing conclusions.</p>
 <div style="overflow-x:auto"><table><tr><th>Workload</th><th>Solo p95</th><th>Shared p95</th><th>Ratio</th><th>Optional gate</th></tr>{rows}</table></div>
+{overlap_section}
 {deadline_section}
 <h2>Runtime checks</h2><ul>{checks}</ul><h2>Scope and limitations</h2><ul>{limits}</ul>
 <p><strong>Hardware isolation: unsupported. Aether kernel policy enforcement: unsupported.</strong></p>

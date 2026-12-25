@@ -89,7 +89,13 @@ def summarize(scenario, samples):
     return summary
 
 
-def measure_batch(session, job, scenario, phase, round_number, barrier=None):
+def overlap_ns(left, right):
+    """Intersect paired host intervals in sample order; touching is not overlap."""
+    return [max(0, min(b, d) - max(a, c))
+            for (a, b), (c, d) in zip(left, right, strict=True)]
+
+
+def measure_batch(session, job, scenario, phase, round_number, barrier=None, windows=None):
     """Time invocations without overlapping either caller's reference checks."""
     for _ in range(scenario['warmup']):
         if not session.correct(session.invoke()):
@@ -100,15 +106,17 @@ def measure_batch(session, job, scenario, phase, round_number, barrier=None):
             barrier.wait(timeout=min(30, scenario['timeout_seconds']))
         start = time.perf_counter_ns()
         result = session.invoke()
-        elapsed = (time.perf_counter_ns() - start) / 1e6
+        end = time.perf_counter_ns()
         if barrier:
             # Both timed calls must finish before either NumPy reference
             # check runs. The wait itself stays outside the latency clock.
             barrier.wait(timeout=min(30, scenario['timeout_seconds']))
         if not session.correct(result):
             raise ValueError(f'Measured correctness failed: {job["name"]}')
+        if windows is not None:
+            windows.append((start, end))
         local.append({'workload': job['name'], 'phase': phase, 'round': round_number,
-                      'sample': sample, 'latency_ms': elapsed})
+                      'sample': sample, 'latency_ms': (end - start) / 1e6})
     return local
 
 
@@ -138,6 +146,7 @@ def execute(output, replay=False):
     samples = []
     rng = random.Random(scenario['seed'])
     orders = []
+    overlaps = []
     for round_number in range(scenario['rounds']):
         phases = ['solo', 'shared']
         rng.shuffle(phases)
@@ -150,10 +159,13 @@ def execute(output, replay=False):
                     samples.extend(measure_batch(sessions[index], jobs[index], scenario, phase, round_number))
             else:
                 barrier = threading.Barrier(2)
+                windows = [[], []]
                 with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
-                    futures = [pool.submit(measure_batch, sessions[i], jobs[i], scenario, phase, round_number, barrier) for i in (0, 1)]
+                    futures = [pool.submit(measure_batch, sessions[i], jobs[i], scenario, phase,
+                                           round_number, barrier, windows[i]) for i in (0, 1)]
                     for future in futures:
                         samples.extend(future.result())
+                overlaps.append(overlap_ns(*windows))
             write_json(output / 'samples.json', samples)
     summary = summarize(scenario, samples)
     passed = all(c['passed'] for c in checks) and all(
@@ -162,6 +174,11 @@ def execute(output, replay=False):
     result = {'schema': 'aether-runtime-eval/v1', 'complete': True, 'passed': passed,
               'adapter': 'iree-cpu', 'environment': environment(), 'phase_order': orders,
               'checks': checks, 'summary': summary, 'limitations': LIMITS,
+              'host_overlap': {
+                  'pairs': sum(map(len, overlaps)),
+                  'overlapping_pairs': sum(ns > 0 for row in overlaps for ns in row),
+                  'by_round_ns': overlaps,
+              },
               'hardware_isolation': {'status': 'unsupported'},
               'kernel_policy_enforcement': {'status': 'unsupported'},
               'replay': replay, 'sample_file': 'samples.json', 'percentile_method': 'nearest rank'}
