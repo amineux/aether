@@ -92,7 +92,10 @@ pub struct Timeline {
     in_flight: u32,
     /// `wait_for` seq of outstanding jobs, index 0 = next to retire.
     preds: [Option<u64>; MAX_IN_FLIGHT as usize],
-    last_timeout: Option<FenceId>,
+    /// Timeout outcomes for the most recent 32 retirements, newest in bit 0.
+    timeout_bits: u32,
+    /// Queries at/below an evicted timeout cannot safely infer success.
+    forgotten_through: u64,
 }
 
 impl Timeline {
@@ -110,7 +113,8 @@ impl Timeline {
             retired: 0,
             in_flight: 0,
             preds: [None; MAX_IN_FLIGHT as usize],
-            last_timeout: None,
+            timeout_bits: 0,
+            forgotten_through: 0,
         }
     }
 
@@ -142,7 +146,8 @@ impl Timeline {
 
     fn snapshot(&self, id: FenceId, wait_for: Option<FenceId>) -> Fence {
         let settled = id.0 > 0 && id.0 <= self.retired;
-        let timed_out = settled && self.last_timeout == Some(id);
+        let timed_out = settled && self.retired - id.0 < 32
+            && self.timeout_bits & (1u32 << (self.retired - id.0)) != 0;
         Fence {
             id,
             timeline: self.id,
@@ -193,8 +198,11 @@ impl Timeline {
     }
 
     /// Poll the retired watermark. Does not consume a credit.
+    /// Timeout outcomes are retained for 32 retirements. At/below the latest
+    /// evicted timeout, return `FenceNotReady` rather than infer completion.
+    /// Callers needing permanent outcomes must retain returned Fence records.
     pub fn wait(&self, id: FenceId) -> Result<Fence, PartitionError> {
-        if id.0 == 0 || id.0 > self.retired || id.0 >= self.next {
+        if id.0 == 0 || id.0 <= self.forgotten_through || id.0 > self.retired || id.0 >= self.next {
             return Err(PartitionError::FenceNotReady);
         }
         Ok(self.snapshot(id, None))
@@ -244,11 +252,10 @@ impl Timeline {
         self.shift_preds();
         self.in_flight -= 1;
         self.retired = id.0;
-        if timed_out {
-            self.last_timeout = Some(id);
-        } else if self.last_timeout == Some(id) {
-            self.last_timeout = None;
+        if self.timeout_bits & (1u32 << 31) != 0 {
+            self.forgotten_through = id.0 - 32;
         }
+        self.timeout_bits = (self.timeout_bits << 1) | u32::from(timed_out);
         Ok(Fence {
             id,
             timeline: self.id,
@@ -426,6 +433,60 @@ mod tests {
         assert!(seen.timed_out);
         assert!(!seen.completed);
         assert_eq!(t.in_flight(), 0);
+    }
+
+    #[test]
+    fn multiple_timeouts_never_become_successful_completions() {
+        let p = profile(4);
+        let mut t = Timeline::new(PartitionId(1));
+        let a = t.submit(&p, None).unwrap();
+        let b = t.submit(&p, Some(a.id)).unwrap();
+        let c = t.submit(&p, Some(b.id)).unwrap();
+        t.timeout(a.id).unwrap();
+        t.complete(b.id).unwrap();
+        t.timeout(c.id).unwrap();
+        for id in [a.id, c.id] {
+            let seen = t.wait(id).unwrap();
+            assert!(seen.timed_out);
+            assert!(!seen.completed);
+            assert_eq!(t.complete(id), Err(PartitionError::Unbound));
+        }
+        assert!(t.wait(b.id).unwrap().completed);
+        assert_eq!(t.in_flight(), 0);
+    }
+
+    #[test]
+    fn evicted_timeout_status_is_refused_not_reported_successful() {
+        let p = profile(1);
+        let mut t = Timeline::new(PartitionId(1));
+        let success = t.submit(&p, None).unwrap();
+        t.complete(success.id).unwrap();
+        let first = t.submit(&p, None).unwrap();
+        t.timeout(first.id).unwrap();
+        for _ in 0..31 {
+            let f = t.submit(&p, None).unwrap();
+            t.complete(f.id).unwrap();
+        }
+        assert!(t.wait(first.id).unwrap().timed_out);
+        let f = t.submit(&p, None).unwrap();
+        t.complete(f.id).unwrap();
+        assert_eq!(t.wait(first.id), Err(PartitionError::FenceNotReady));
+        assert_eq!(t.wait(success.id), Err(PartitionError::FenceNotReady));
+        assert!(t.wait(FenceId(3)).unwrap().completed);
+        assert!(t.wait(f.id).unwrap().completed);
+        assert_eq!(t.retired(), 34);
+        assert_eq!(t.in_flight(), 0);
+    }
+
+    #[test]
+    fn successful_history_survives_without_evicted_timeouts() {
+        let p = profile(1);
+        let mut t = Timeline::new(PartitionId(1));
+        for _ in 0..70 {
+            let f = t.submit(&p, None).unwrap();
+            t.complete(f.id).unwrap();
+        }
+        assert!(t.wait(FenceId(1)).unwrap().completed);
     }
 
     #[test]
