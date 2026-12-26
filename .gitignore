@@ -27,3 +27,14 @@ boot/x86_64/kernel.bin
 *.o
 *.elf
 !boot/**/*.ld
+
+# Reserved private material (also checked if force-added).
+.private/
+private/
+aether-private/
+proprietary/
+confidential/
+customer-data/
+inventions/
+.env
+.env.*
