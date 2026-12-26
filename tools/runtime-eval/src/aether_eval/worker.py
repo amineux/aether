@@ -95,14 +95,123 @@ def overlap_ns(left, right):
             for (a, b), (c, d) in zip(left, right, strict=True)]
 
 
-def summarize_overlap(scenario, overlaps):
+OVERLAP_BUCKETS = ('0%', '(0%, 50%]', '(50%, 100%]')
+HIGH_OVERLAP_BUCKET = '(50%, 100%]'
+LOW_OVERLAP_BUCKET = '0%'
+
+
+def overlap_ratio(window, peer):
+    """Share of this call's duration that intersects the peer window, in [0, 1].
+
+    Uses the same monotonic endpoints already captured for latency. Zero-duration
+    or inverted windows contribute 0.0 so a missing interval cannot inflate overlap.
+    """
+    start, end = window
+    duration = end - start
+    if duration <= 0:
+        return 0.0
+    overlap = max(0, min(end, peer[1]) - max(start, peer[0]))
+    return min(1.0, overlap / duration)
+
+
+def overlap_bucket(ratio):
+    if ratio <= 0:
+        return '0%'
+    if ratio <= 0.5:
+        return '(0%, 50%]'
+    return '(50%, 100%]'
+
+
+def nearest_rank(values, percentile):
+    ordered = sorted(values)
+    return ordered[math.ceil(percentile * len(ordered)) - 1]
+
+
+def bucket_latency_stats(values):
+    """Nearest-rank p50/p95 for one overlap bucket; empty buckets stay descriptive."""
+    positive = [x for x in values if type(x) in (int, float) and math.isfinite(x) and x > 0]
+    result = {'count': len(values), 'p50_ms': None, 'p95_ms': None,
+              'min_ms': None, 'max_ms': None, 'mean_ms': None}
+    if not positive:
+        return result
+    summary = stats(positive)
+    result.update(summary)
+    result['count'] = len(values)
+    result['p50_ms'] = nearest_rank(positive, .50)
+    return result
+
+
+def _validate_windows(scenario, windows):
+    jobs = scenario['workloads']
+    samples = scenario['samples']
+    if not isinstance(windows, list) or len(windows) != scenario['rounds']:
+        raise ValueError('Missing or extra host timing windows')
+    for row in windows:
+        if not isinstance(row, (list, tuple)) or len(row) != len(jobs):
+            raise ValueError('Each round needs paired host timing windows')
+        for series in row:
+            if not isinstance(series, list) or len(series) != samples:
+                raise ValueError('Missing or extra host timing windows')
+            for window in series:
+                if (not isinstance(window, (list, tuple)) or len(window) != 2
+                        or any(type(x) is not int for x in window) or window[1] < window[0]):
+                    raise ValueError('Host timing windows must be integer [start, end] pairs')
+
+
+def summarize_tail_attribution(scenario, windows):
+    """Bucket shared-call latency by per-call host overlap; no extra timed work."""
+    _validate_windows(scenario, windows)
+    jobs = scenario['workloads']
+    ratios = {job['name']: [] for job in jobs}
+    latencies = {job['name']: {bucket: [] for bucket in OVERLAP_BUCKETS} for job in jobs}
+    for row in windows:
+        paired = list(zip(row[0], row[1], strict=True))
+        for index, job in enumerate(jobs):
+            round_ratios = []
+            for left, right in paired:
+                window, peer = (left, right) if index == 0 else (right, left)
+                ratio = overlap_ratio(window, peer)
+                round_ratios.append(ratio)
+                latencies[job['name']][overlap_bucket(ratio)].append((window[1] - window[0]) / 1e6)
+            ratios[job['name']].append(round_ratios)
+    by_workload = {}
+    for job in jobs:
+        name = job['name']
+        buckets = {bucket: bucket_latency_stats(latencies[name][bucket]) for bucket in OVERLAP_BUCKETS}
+        high, low = buckets[HIGH_OVERLAP_BUCKET], buckets[LOW_OVERLAP_BUCKET]
+        comparable = high['p50_ms'] is not None and low['p50_ms'] is not None
+        by_workload[name] = {
+            'buckets': buckets,
+            'high_vs_low': {
+                'high_bucket': HIGH_OVERLAP_BUCKET,
+                'low_bucket': LOW_OVERLAP_BUCKET,
+                'high_count': high['count'],
+                'low_count': low['count'],
+                'p50_delta_ms': (high['p50_ms'] - low['p50_ms']) if comparable else None,
+                'p95_delta_ms': (high['p95_ms'] - low['p95_ms']) if comparable else None,
+            },
+        }
+    return {
+        'method': 'nearest rank',
+        'ratio': 'overlap_ns / call_duration_ns',
+        'buckets': list(OVERLAP_BUCKETS),
+        'high_overlap_bucket': HIGH_OVERLAP_BUCKET,
+        'low_overlap_bucket': LOW_OVERLAP_BUCKET,
+        'by_round_ratio': ratios,
+        'by_workload': by_workload,
+        'evidence': 'host-observed concurrency',
+        'hardware_isolation_proof': False,
+    }
+
+
+def summarize_overlap(scenario, overlaps, windows=None):
     samples = scenario['samples']
     if len(overlaps) != scenario['rounds'] or any(len(row) != samples for row in overlaps):
         raise ValueError('Missing or extra host overlap measurements')
     counts = [sum(ns > 0 for ns in row) for row in overlaps]
     minimum = scenario.get('min_host_overlap_rate')
     worst_rate = min(counts) / samples
-    return {
+    summary = {
         'pairs': len(counts) * samples,
         'overlapping_pairs': sum(counts),
         'by_round_ns': overlaps,
@@ -113,6 +222,11 @@ def summarize_overlap(scenario, overlaps):
             'worst_round_rate': worst_rate,
         },
     }
+    if windows is not None:
+        attribution = summarize_tail_attribution(scenario, windows)
+        summary['by_round_ratio'] = attribution['by_round_ratio']
+        summary['tail_attribution'] = attribution
+    return summary
 
 
 def measure_batch(session, job, scenario, phase, round_number, barrier=None, windows=None):
@@ -167,6 +281,7 @@ def execute(output, replay=False):
     rng = random.Random(scenario['seed'])
     orders = []
     overlaps = []
+    shared_windows = []
     for round_number in range(scenario['rounds']):
         phases = ['solo', 'shared']
         rng.shuffle(phases)
@@ -186,9 +301,10 @@ def execute(output, replay=False):
                     for future in futures:
                         samples.extend(future.result())
                 overlaps.append(overlap_ns(*windows))
+                shared_windows.append([list(windows[0]), list(windows[1])])
             write_json(output / 'samples.json', samples)
     summary = summarize(scenario, samples)
-    host_overlap = summarize_overlap(scenario, overlaps)
+    host_overlap = summarize_overlap(scenario, overlaps, shared_windows)
     passed = host_overlap['gate']['status'] != 'failed' and all(c['passed'] for c in checks) and all(
         v['latency_gate']['status'] != 'failed' and v.get('deadline_gate', {}).get('status') != 'failed'
         for v in summary.values())
