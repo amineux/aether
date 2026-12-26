@@ -83,7 +83,12 @@ def validate(bundle):
     # The interpreter path belongs to the capture host, not the rendering host.
     # Keep every script and argument exact while validating against that path.
     executable = data.get('python_executable')
-    if not isinstance(executable, str) or not pathlib.PurePosixPath(executable).is_absolute():
+    # A portable bundle can be captured on a different OS from the renderer.
+    # PureWindowsPath rejects drive-relative (C:python.exe) and rooted-only
+    # (\python.exe) paths; those must not be accepted as capture identities.
+    if not isinstance(executable, str) or not (
+            pathlib.PurePosixPath(executable).is_absolute()
+            or pathlib.PureWindowsPath(executable).is_absolute()):
         issues.append('Missing or invalid capture Python executable; recapture the bundle.')
     else:
         expected = {name: [executable, *command[1:]] if command[0] == sys.executable else command

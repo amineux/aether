@@ -87,6 +87,30 @@ class ReportTests(unittest.TestCase):
         check['command'] = [self.data['python_executable'], '-c', 'print("PASS")']
         self.assertTrue(self.validate())
 
+    def test_windows_capture_interpreter_is_portable(self):
+        commands = dict(report.COMMANDS)
+        for executable in (r'C:\capture-host\Python\python.exe',
+                           'C:/capture-host/Python/python.exe',
+                           r'\\capture-host\tools\python.exe'):
+            with self.subTest(executable=executable):
+                self.data['python_executable'] = executable
+                for check in self.data['checks']:
+                    command = commands[check['name']]
+                    if command[0] == sys.executable:
+                        check['command'] = [executable, *command[1:]]
+                self.assertEqual([], self.validate())
+                check = next(c for c in self.data['checks'] if c['name'] == 'prove-it')
+                check['command'] = [executable, '-c', 'print("PASS")']
+                self.assertTrue(any('unexpected command' in issue for issue in self.validate()))
+
+    def test_relative_capture_interpreters_are_rejected(self):
+        for executable in ('python3', './python3', 'C:python.exe',
+                           r'\Python\python.exe', '', None):
+            with self.subTest(executable=executable):
+                self.data['python_executable'] = executable
+                self.assertTrue(any('capture Python executable' in issue
+                                    for issue in self.validate()))
+
     def test_lockfile_integrity(self):
         (self.bundle / 'Cargo.lock').write_text('changed')
         self.assertTrue(self.validate())
