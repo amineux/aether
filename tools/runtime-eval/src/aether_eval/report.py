@@ -10,10 +10,21 @@ def render(result, output):
     overlap = result.get('host_overlap')
     overlap_section = ''
     if overlap:
+        gate = overlap.get('gate')
+        gate_text = ''
+        if gate:
+            minimum = gate['min_host_overlap_rate']
+            gate_text = f'<p>Lowest round overlap: {gate["worst_round_rate"]:.2%}.'
+            if minimum is not None:
+                gate_text += f' Requested minimum in every round: {minimum:.2%}. Gate: {esc(gate["status"])}.'
+            else:
+                gate_text += ' No minimum requested.'
+            gate_text += '</p>'
         overlap_section = (
             f'<h2>Shared host timing</h2><p>{esc(overlap["overlapping_pairs"])}/{esc(overlap["pairs"])} '
             'pairs had overlapping host invocation windows. A shared start barrier does not guarantee '
-            'overlap. This is descriptive only and does not prove simultaneous device execution.</p>'
+            'overlap. Host overlap does not prove simultaneous device execution.</p>'
+            + gate_text
         )
     deadlines = []
     for name, entry in result.get('summary', {}).items():
@@ -50,7 +61,7 @@ def render(result, output):
 <meta name="viewport" content="width=device-width,initial-scale=1"><title>Aether runtime evaluation</title>
 <style>body{{font:16px/1.6 system-ui;background:#0d1420;color:#e6ecf5;margin:0}}main{{max-width:1000px;margin:auto;padding:40px 24px}}a{{color:#8edcdb}}h1{{font-size:42px}}td,th{{padding:12px;border-bottom:1px solid #3c5068;text-align:left}}.box{{border:1px solid #3c5068;border-radius:12px;padding:20px;margin:24px 0}}table{{width:100%}}@media print{{body{{background:white;color:black}}}}</style>
 <main><p>AETHER / EXTERNAL RUNTIME EVALUATION</p><h1>Two workloads. One CPU device.</h1>
-<div class="box"><strong>{status}</strong>{error}<p>Real IREE execution. A passed run means correctness and requested latency/deadline gates passed; it is not proof of speed superiority, future deadline compliance or hardware isolation.</p></div>
+<div class="box"><strong>{status}</strong>{error}<p>Real IREE execution. A passed run means correctness and requested gates passed; it is not proof of speed superiority, future deadline compliance or hardware isolation.</p></div>
 <h2>Invocation latency</h2><p>p95 in milliseconds, nearest-rank percentile. Shared / solo ratios above 1 indicate slower observed shared execution. Compare repeated rounds and raw samples before drawing conclusions.</p>
 <div style="overflow-x:auto"><table><tr><th>Workload</th><th>Solo p95</th><th>Shared p95</th><th>Ratio</th><th>Optional gate</th></tr>{rows}</table></div>
 {overlap_section}

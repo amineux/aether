@@ -30,7 +30,7 @@ def read_json(path):
 def validate(data):
     if not isinstance(data, dict):
         raise ValueError('Scenario must be a JSON object')
-    allowed = set(DEFAULT) | {'max_p95_slowdown'}
+    allowed = set(DEFAULT) | {'max_p95_slowdown', 'min_host_overlap_rate'}
     if set(data) - allowed:
         raise ValueError(f'Unknown scenario fields: {sorted(set(data) - allowed)}')
     if data.get('schema') != 'aether-scenario/v1' or data.get('adapter') != 'iree-cpu':
@@ -45,6 +45,10 @@ def validate(data):
             raise ValueError(f'{key} must be finite and positive')
     if 'max_p95_slowdown' in data:
         positive(data['max_p95_slowdown'], 'max_p95_slowdown')
+    if 'min_host_overlap_rate' in data:
+        rate = data['min_host_overlap_rate']
+        if type(rate) not in (int, float) or not 0 <= rate <= 1:
+            raise ValueError('min_host_overlap_rate must be a finite rate in [0, 1]')
     jobs = data.get('workloads')
     if not isinstance(jobs, list) or len(jobs) != 2:
         raise ValueError('Exactly two workloads are required')

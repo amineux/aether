@@ -95,6 +95,26 @@ def overlap_ns(left, right):
             for (a, b), (c, d) in zip(left, right, strict=True)]
 
 
+def summarize_overlap(scenario, overlaps):
+    samples = scenario['samples']
+    if len(overlaps) != scenario['rounds'] or any(len(row) != samples for row in overlaps):
+        raise ValueError('Missing or extra host overlap measurements')
+    counts = [sum(ns > 0 for ns in row) for row in overlaps]
+    minimum = scenario.get('min_host_overlap_rate')
+    worst_rate = min(counts) / samples
+    return {
+        'pairs': len(counts) * samples,
+        'overlapping_pairs': sum(counts),
+        'by_round_ns': overlaps,
+        'gate': {
+            'status': ('not_requested' if minimum is None else
+                       ('passed' if worst_rate >= minimum else 'failed')),
+            'min_host_overlap_rate': minimum,
+            'worst_round_rate': worst_rate,
+        },
+    }
+
+
 def measure_batch(session, job, scenario, phase, round_number, barrier=None, windows=None):
     """Time invocations without overlapping either caller's reference checks."""
     for _ in range(scenario['warmup']):
@@ -168,17 +188,14 @@ def execute(output, replay=False):
                 overlaps.append(overlap_ns(*windows))
             write_json(output / 'samples.json', samples)
     summary = summarize(scenario, samples)
-    passed = all(c['passed'] for c in checks) and all(
+    host_overlap = summarize_overlap(scenario, overlaps)
+    passed = host_overlap['gate']['status'] != 'failed' and all(c['passed'] for c in checks) and all(
         v['latency_gate']['status'] != 'failed' and v.get('deadline_gate', {}).get('status') != 'failed'
         for v in summary.values())
     result = {'schema': 'aether-runtime-eval/v1', 'complete': True, 'passed': passed,
               'adapter': 'iree-cpu', 'environment': environment(), 'phase_order': orders,
               'checks': checks, 'summary': summary, 'limitations': LIMITS,
-              'host_overlap': {
-                  'pairs': sum(map(len, overlaps)),
-                  'overlapping_pairs': sum(ns > 0 for row in overlaps for ns in row),
-                  'by_round_ns': overlaps,
-              },
+              'host_overlap': host_overlap,
               'hardware_isolation': {'status': 'unsupported'},
               'kernel_policy_enforcement': {'status': 'unsupported'},
               'replay': replay, 'sample_file': 'samples.json', 'percentile_method': 'nearest rank'}
