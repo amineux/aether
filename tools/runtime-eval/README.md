@@ -59,6 +59,7 @@ Edit the JSON created by `init`:
 | `workloads[].deadline_ms` | Optional threshold for reporting deadline misses; descriptive unless a miss-rate gate is requested |
 | `workloads[].max_deadline_miss_rate` | Optional gate on this workload's shared miss fraction, in [0,1]; requires `deadline_ms` |
 | `max_p95_slowdown` | Optional CI gate on shared p95 / solo p95 for both workloads |
+| `min_host_overlap_rate` | Optional minimum fraction of shared pairs with positive host overlap, in [0,1], required in every round |
 
 Default: 10 samples × 3 rounds × 2 phases × 2 workloads = 120 measured calls.
 No performance gate is enabled by default. Adding `"max_p95_slowdown": 2.0`
@@ -100,7 +101,12 @@ In `result.json`, `host_overlap.by_round_ns[round][sample]` records the duration
 common to both timed host intervals in nanoseconds (zero for touching or
 disjoint intervals). The report counts positive intersections over all shared
 pairs. Even a brief intersection counts; this neither measures device utilization
-nor changes the pass criteria. Replay measures new intervals.
+nor proves simultaneous device execution. By default overlap does not affect
+pass criteria. For example, `"min_host_overlap_rate": 0.8` requires at least 80%
+overlap in **each** round; a strong round cannot mask a mostly serial one.
+The JSON and HTML show the weakest round and gate outcome. A failed gate leaves
+the full latency samples intact and exits 1. Replay measures new intervals and
+applies the saved threshold to those intervals.
 
 Nearest-rank p95, mean, minimum, maximum, counts and per-round ratios are recorded
 with all raw samples. CPU resources are not reserved; power state and other host workloads

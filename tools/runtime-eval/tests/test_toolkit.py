@@ -13,12 +13,19 @@ from aether_eval import cli
 from aether_eval.common import digest, write_json, run_process
 from aether_eval.report import render
 from aether_eval.scenario import DEFAULT, read_json, validate
-from aether_eval.worker import stats, summarize
+from aether_eval.worker import stats, summarize, summarize_overlap
 
 
 class ScenarioTests(unittest.TestCase):
     def test_default_valid(self):
         validate(copy.deepcopy(DEFAULT))
+
+    def test_overlap_threshold_range(self):
+        for value in (0, 0.8, 1):
+            validate(dict(DEFAULT, min_host_overlap_rate=value))
+        for value in (True, None, '0.8', -0.1, 1.1, float('nan'), float('inf'), 10**1000):
+            with self.subTest(value=value), self.assertRaisesRegex(ValueError, 'min_host_overlap_rate'):
+                validate(dict(DEFAULT, min_host_overlap_rate=value))
 
     def test_bad_values(self):
         for key, value in [('samples', True), ('samples', 0), ('rounds', 100), ('seed', -1),
@@ -56,6 +63,20 @@ class ScenarioTests(unittest.TestCase):
 
 
 class MeasurementTests(unittest.TestCase):
+    def test_overlap_gate_uses_weakest_round_and_retains_every_pair(self):
+        scenario = dict(DEFAULT, samples=4, rounds=2)
+        intervals = [[1, 2, 3, 4], [0, 0, 1, 0]]
+        for limit, status in [(None, 'not_requested'), (0.5, 'failed'), (0.25, 'passed')]:
+            with self.subTest(limit=limit):
+                config = scenario if limit is None else dict(scenario, min_host_overlap_rate=limit)
+                measured = summarize_overlap(config, intervals)
+                self.assertEqual((5, 8), (measured['overlapping_pairs'], measured['pairs']))
+                self.assertEqual(intervals, measured['by_round_ns'])
+                self.assertEqual(0.25, measured['gate']['worst_round_rate'])
+                self.assertEqual(status, measured['gate']['status'])
+        with self.assertRaises(ValueError):
+            summarize_overlap(scenario, [intervals[0], [1]])
+
     def samples(self):
         scenario = copy.deepcopy(DEFAULT)
         scenario.update(samples=3, rounds=1, max_p95_slowdown=1.5)
@@ -205,11 +226,34 @@ class FailureTests(unittest.TestCase):
 
 @unittest.skipUnless(os.environ.get('AETHER_IREE_TEST') == '1', 'enable real IREE integration with AETHER_IREE_TEST=1')
 class RealIreeTests(unittest.TestCase):
+    def test_failed_overlap_gate_keeps_complete_measurements(self):
+        from aether_eval.worker import execute
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = pathlib.Path(directory)
+            scenario = copy.deepcopy(DEFAULT)
+            scenario.update(samples=3, rounds=1, warmup=0, min_host_overlap_rate=0.5)
+            scenario['workloads'][0]['shape'] = [8, 8]
+            scenario['workloads'][1]['shape'] = [8, 8, 8]
+            write_json(root / 'scenario.json', scenario)
+            # Make the overlap observation deterministic while exercising real
+            # runtime outputs and the production result/exit path.
+            with patch('aether_eval.worker.overlap_ns', return_value=[0, 0, 0]):
+                self.assertEqual(1, execute(root))
+            result = read_json(root / 'result.json')
+            self.assertTrue(result['complete'])
+            self.assertFalse(result['passed'])
+            self.assertTrue(all(check['passed'] for check in result['checks']))
+            self.assertEqual('failed', result['host_overlap']['gate']['status'])
+            self.assertEqual(12, len(read_json(root / 'samples.json')))
+            render(result, root)
+            self.assertIn('Gate: failed', (root / 'report.html').read_text())
+
     def test_compile_measure_replay_and_regression_gate(self):
         with tempfile.TemporaryDirectory() as directory:
             root = pathlib.Path(directory)
             scenario = copy.deepcopy(DEFAULT)
-            scenario.update(samples=3, rounds=2, warmup=1)
+            scenario.update(samples=3, rounds=2, warmup=1, min_host_overlap_rate=0)
             scenario['workloads'][0]['shape'] = [8, 8]
             scenario['workloads'][1]['shape'] = [8, 8, 8]
             write_json(root / 'scenario.json', scenario)
@@ -230,6 +274,7 @@ class RealIreeTests(unittest.TestCase):
                 self.assertEqual([3, 3], list(map(len, overlap['by_round_ns'])))
                 count = sum(ns > 0 for row in overlap['by_round_ns'] for ns in row)
                 self.assertEqual(count, overlap['overlapping_pairs'])
+                self.assertEqual('passed', overlap['gate']['status'])
                 self.assertIn(f'{count}/6 pairs had overlapping', (root / run / 'report.html').read_text())
             self.assertTrue(read_json(root / 'second/result.json')['replay'])
             self.assertEqual(read_json(root / 'first/artifacts.json'), read_json(root / 'second/artifacts.json'))
