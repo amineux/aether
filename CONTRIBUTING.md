@@ -5,6 +5,10 @@
 Use this workflow for Grok, Codex, and human contributions. GitHub is the shared
 source of truth; agents do not automatically communicate with each other.
 
+Keep proprietary work outside the checkout. Follow the [public/private
+publication boundary](docs/PRIVATE_WORK.md) before staging or pushing; automated
+path checks do not replace the owner's disclosure decision.
+
 1. Fetch `origin/main` and read open PRs, their latest commits, checks, and review
    discussion before starting. Reuse work already in progress.
 2. Use a separate branch and PR for each task. State the files and API boundaries
