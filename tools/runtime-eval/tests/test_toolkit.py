@@ -275,7 +275,12 @@ class RealIreeTests(unittest.TestCase):
                 count = sum(ns > 0 for row in overlap['by_round_ns'] for ns in row)
                 self.assertEqual(count, overlap['overlapping_pairs'])
                 self.assertEqual('passed', overlap['gate']['status'])
-                self.assertIn(f'{count}/6 pairs had overlapping', (root / run / 'report.html').read_text())
+                self.assertIn('tail_attribution', overlap)
+                self.assertEqual([3, 3], list(map(len, overlap['by_round_ratio']['image-preprocess'])))
+                html = (root / run / 'report.html').read_text()
+                self.assertIn(f'{count}/6 pairs had overlapping', html)
+                self.assertIn('Overlap-Stratified Tail Attribution', html)
+                self.assertIn('Host-observed concurrency evidence', html)
             self.assertTrue(read_json(root / 'second/result.json')['replay'])
             self.assertEqual(read_json(root / 'first/artifacts.json'), read_json(root / 'second/artifacts.json'))
             scenario['max_p95_slowdown'] = 1e-12

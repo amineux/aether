@@ -26,6 +26,44 @@ def render(result, output):
             'overlap. Host overlap does not prove simultaneous device execution.</p>'
             + gate_text
         )
+        attribution = overlap.get('tail_attribution')
+        if attribution:
+            bucket_rows = []
+            labels = attribution.get('buckets') or []
+            for name, entry in attribution.get('by_workload', {}).items():
+                buckets = entry.get('buckets', {})
+                for bucket in labels:
+                    stats_row = buckets.get(bucket, {})
+                    def ms(key, row=stats_row):
+                        value = row.get(key)
+                        return '—' if value is None else f'{value:.3f}'
+                    bucket_rows.append(
+                        f'<tr><td>{esc(name)}</td><td>{esc(bucket)}</td>'
+                        f'<td>{esc(stats_row.get("count", 0))}</td>'
+                        f'<td>{ms("p50_ms")}</td><td>{ms("p95_ms")}</td></tr>'
+                    )
+                delta = entry.get('high_vs_low', {})
+                def delta_ms(key, row=delta):
+                    value = row.get(key)
+                    return 'unavailable' if value is None else f'{value:+.3f} ms'
+                bucket_rows.append(
+                    f'<tr><td>{esc(name)}</td><td>high − low p50/p95</td>'
+                    f'<td>{esc(delta.get("high_count", 0))}/{esc(delta.get("low_count", 0))}</td>'
+                    f'<td>{delta_ms("p50_delta_ms")}</td><td>{delta_ms("p95_delta_ms")}</td></tr>'
+                )
+            overlap_section += (
+                '<h2>Overlap-Stratified Tail Attribution</h2>'
+                '<p>Host-observed concurrency evidence from paired monotonic windows. '
+                'Each shared call is bucketed by the fraction of its own duration that '
+                'overlapped its peer: 0%, (0%, 50%], or (50%, 100%]. '
+                'p50 and p95 use the nearest-rank method. '
+                'Deltas compare high-overlap calls ((50%, 100%]) with low-overlap calls (0%); '
+                'a missing bucket leaves the delta unavailable. '
+                'This is not hardware isolation proof.</p>'
+                '<div style="overflow-x:auto"><table><tr><th>Workload</th><th>Overlap bucket</th>'
+                '<th>Calls</th><th>p50 ms</th><th>p95 ms</th></tr>'
+                + ''.join(bucket_rows) + '</table></div>'
+            )
     deadlines = []
     for name, entry in result.get('summary', {}).items():
         rows += f'<tr><td>{esc(name)}</td><td>{entry["solo"]["p95_ms"]:.3f}</td><td>{entry["shared"]["p95_ms"]:.3f}</td><td>{entry["p95_slowdown"]:.2f}×</td><td>{esc(entry["latency_gate"]["status"])}</td></tr>'
