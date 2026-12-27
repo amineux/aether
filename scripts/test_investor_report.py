@@ -84,6 +84,31 @@ class ReportTests(unittest.TestCase):
         self.assertIn('diligence: stdout is missing 1 required output marker', rendered)
         self.assertNotIn('HOST EVIDENCE VERIFIED', rendered)
 
+    def test_closing_marker_cannot_replace_opening_marker(self):
+        path = self.bundle / 'diligence.stdout.log'
+        stdout = path.read_bytes().replace(b'[diligence] host Path B\n', b'')
+        self.assertIn(b'[diligence] host Path B sealed', stdout)
+        path.write_bytes(stdout)
+        check = next(c for c in self.data['checks'] if c['name'] == 'diligence')
+        check['logs']['stdout'] = hashlib.sha256(stdout).hexdigest()
+        self.assertTrue(self.validate())
+
+    def test_unusable_marker_file_cannot_verify_output(self):
+        contract = self.bundle / 'examples/diligence-demo/expected.txt'
+        contract.parent.mkdir(parents=True)
+        with patch('collect_evidence.ROOT', self.bundle):
+            for contents in (b'', b'# comment only\n  ', b'\xff', None):
+                with self.subTest(contents=contents):
+                    if contents is None:
+                        contract.unlink()
+                    else:
+                        contract.write_bytes(contents)
+                    self.assertTrue(self.validate())
+
+    def test_variable_output_after_marker_is_allowed(self):
+        self.assertEqual([], report.missing_diligence_markers(
+            MARKERS.read_text(encoding='utf-8').replace('fences=', 'fences=42')))
+
     def test_dirty_start_or_end(self):
         for key in ('working_tree', 'working_tree_end'):
             self.data['metadata'][key]['stdout'] = ' M core/src/lib.rs'
