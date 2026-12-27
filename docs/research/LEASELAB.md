@@ -29,6 +29,9 @@ does not model fences, DMA, concurrency or hardware invalidations.
   components described in the repository README.
 - New: `site/js/lease-model.mjs` implements the analytical planner and admission
   sketch. `site/simulation.html` makes the assumptions and decisions inspectable.
+- New: `core/src/leaselab.rs` is the host Rust model of the same lease tuple,
+  `plan_locality` cost comparator and `verify_lease_admission` checks. It is
+  host-model admission logic, not kernel enforcement or hardware isolation.
 - Not implemented: kernel planner integration, hardware leases, race-safe epoch
   invalidation, real inference execution or measured throughput/power savings.
 
