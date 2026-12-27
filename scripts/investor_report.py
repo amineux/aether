@@ -11,7 +11,7 @@ import json
 import pathlib
 import sys
 
-from collect_evidence import COMMANDS, source_issues
+from collect_evidence import COMMANDS, missing_diligence_markers, source_issues
 from evidence_io import atomic_write_text
 
 
@@ -108,8 +108,16 @@ def validate(bundle):
         for stream in ('stdout', 'stderr'):
             path = bundle / f'{name}.{stream}.log'
             digest = check.get('logs', {}).get(stream)
-            if not path.is_file() or hashlib.sha256(path.read_bytes()).hexdigest() != digest:
+            if not path.is_file():
                 issues.append(f'{name}: {stream} log is missing or changed.')
+                continue
+            log = path.read_bytes()
+            if hashlib.sha256(log).hexdigest() != digest:
+                issues.append(f'{name}: {stream} log is missing or changed.')
+            elif name == 'diligence' and stream == 'stdout':
+                missing = missing_diligence_markers(log.decode('utf-8'))
+                if missing:
+                    issues.append(f'{name}: stdout is missing {len(missing)} required output marker(s).')
     return data, issues
 
 

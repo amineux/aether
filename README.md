@@ -46,7 +46,8 @@ python3 scripts/investor_report.py /tmp/aether-evaluation
 ```
 
 Choose a new output directory for each run. The report checks required commands,
-clean source provenance and log checksums. Failed or incomplete checks remain
+clean source provenance, log checksums, and the required diligence markers in
+the captured stdout. Failed or incomplete checks remain
 visible; a verified host bundle is not a production-readiness verdict.
 CI retains the report and adjacent logs in its host-evidence artifact.
 
