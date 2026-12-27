@@ -32,6 +32,12 @@ COMMANDS = [
 ]
 
 
+def missing_diligence_markers(stdout):
+    markers = (ROOT / "examples/diligence-demo/expected.txt").read_text(encoding="utf-8")
+    return [line for line in markers.splitlines()
+            if line.strip() and not line.startswith("#") and line not in stdout]
+
+
 def source_issues(metadata, commit_sha):
     """One source identity shared by collection, freshness checks and reports."""
     issues = []
@@ -128,11 +134,7 @@ def main():
         code, stdout, stderr = run(command, args.timeout)
         (output / f"{label}.stdout.log").write_text(stdout, encoding="utf-8")
         (output / f"{label}.stderr.log").write_text(stderr, encoding="utf-8")
-        missing = []
-        if label == "diligence":
-            needles = (ROOT / "examples/diligence-demo/expected.txt").read_text(encoding="utf-8")
-            missing = [line for line in needles.splitlines()
-                       if line.strip() and not line.startswith("#") and line not in stdout]
+        missing = missing_diligence_markers(stdout) if label == "diligence" else []
         passed = code == 0 and not missing
         failed |= not passed
         metadata["checks"].append(dict(name=label, command=command,

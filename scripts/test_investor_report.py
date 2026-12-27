@@ -11,6 +11,8 @@ import unittest
 
 import investor_report as report
 
+MARKERS = pathlib.Path(report.__file__).resolve().parents[1] / 'examples/diligence-demo/expected.txt'
+
 
 class ReportTests(unittest.TestCase):
     def setUp(self):
@@ -32,8 +34,9 @@ class ReportTests(unittest.TestCase):
             check = dict(name=name, command=command, exit_code=0, passed=True,
                          missing_expected_lines=[], logs={})
             for stream in ('stdout', 'stderr'):
-                (self.bundle / f'{name}.{stream}.log').write_bytes(b'log')
-                check['logs'][stream] = hashlib.sha256(b'log').hexdigest()
+                contents = MARKERS.read_bytes() if (name, stream) == ('diligence', 'stdout') else b'log'
+                (self.bundle / f'{name}.{stream}.log').write_bytes(contents)
+                check['logs'][stream] = hashlib.sha256(contents).hexdigest()
             self.data['checks'].append(check)
 
     def validate(self):
@@ -62,6 +65,24 @@ class ReportTests(unittest.TestCase):
         self.assertTrue(self.validate())
         path.unlink()
         self.assertTrue(self.validate())
+
+    def test_matching_hash_and_passed_flags_cannot_replace_required_stdout(self):
+        check = next(c for c in self.data['checks'] if c['name'] == 'diligence')
+        marker = b'[diligence] host Path B sealed'
+        path = self.bundle / 'diligence.stdout.log'
+        contents = path.read_bytes()
+        self.assertIn(marker, contents)
+        # Keep the hash consistent and put the omitted line in stderr instead.
+        stdout = contents.replace(marker, b'')
+        path.write_bytes(stdout)
+        (self.bundle / 'diligence.stderr.log').write_bytes(marker)
+        check['logs'] = dict(stdout=hashlib.sha256(stdout).hexdigest(),
+                             stderr=hashlib.sha256(marker).hexdigest())
+        self.validate()
+        self.assertEqual(1, self.run_cli())
+        rendered = (self.bundle / 'investor-report.html').read_text()
+        self.assertIn('diligence: stdout is missing 1 required output marker', rendered)
+        self.assertNotIn('HOST EVIDENCE VERIFIED', rendered)
 
     def test_dirty_start_or_end(self):
         for key in ('working_tree', 'working_tree_end'):
