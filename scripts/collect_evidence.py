@@ -33,9 +33,25 @@ COMMANDS = [
 
 
 def missing_diligence_markers(stdout):
-    markers = (ROOT / "examples/diligence-demo/expected.txt").read_text(encoding="utf-8")
-    return [line for line in markers.splitlines()
-            if line.strip() and not line.startswith("#") and line not in stdout]
+    try:
+        text = (ROOT / "examples/diligence-demo/expected.txt").read_text(encoding="utf-8")
+    except (OSError, UnicodeError):
+        return ["<unreadable diligence marker file>"]
+    required = [line for line in text.splitlines()
+                if line.strip() and not line.lstrip().startswith("#")]
+    if not required:
+        return ["<empty diligence marker file>"]
+
+    # A closing line can contain the opening marker. Credit only the most
+    # specific marker on each line, allowing variable suffixes such as counts.
+    ordered = sorted(required, key=len, reverse=True)
+    found = set()
+    for line in stdout.splitlines():
+        for marker in ordered:
+            if marker in line:
+                found.add(marker)
+                break
+    return [marker for marker in required if marker not in found]
 
 
 def source_issues(metadata, commit_sha):
