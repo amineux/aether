@@ -34,6 +34,20 @@ def digest(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
+def cpu_affinity_ids():
+    """Snapshot the calling thread's allowed CPU IDs, or None if unavailable.
+
+    Affinity describes placement eligibility, not CPU reservation or quota.
+    """
+    get_affinity = getattr(os, 'sched_getaffinity', None)
+    if get_affinity is None:
+        return None
+    try:
+        return sorted(get_affinity(0))
+    except (OSError, NotImplementedError):
+        return None
+
+
 def environment():
     from . import __version__
     versions = {}
@@ -54,7 +68,8 @@ def environment():
                     git[key] = None
             break
     return {'toolkit_version': __version__, 'python': sys.version, 'platform': platform.platform(),
-            'machine': platform.machine(), 'cpu_count': os.cpu_count(), 'packages': versions,
+            'machine': platform.machine(), 'cpu_count': os.cpu_count(),
+            'cpu_affinity_ids': cpu_affinity_ids(), 'packages': versions,
             'source': git or {'commit': None, 'note': 'Installed distribution; no source checkout available'}}
 
 
