@@ -72,6 +72,11 @@ overlap fails; stop correctness interpretation on any mismatched output. Do not
 filter failing samples or claim exact timing reproduction. Shared CI timing is
 not a product performance baseline.
 
+Keep the same CPU placement for compared runs and inspect
+`environment.cpu_affinity_ids` in `result.json`. This is the calling thread's
+allowed logical CPU set at environment capture (`null` when unavailable).
+It does not record where every invocation ran, reserve CPUs or describe quota.
+
 ## 3. Preserve the supported boot and admission contracts
 
 **Owner:** systems engineer. **Reviewer:** kernel maintainer.
