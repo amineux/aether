@@ -9,6 +9,8 @@ import subprocess
 import sys
 import tempfile
 
+from .cpu_quota import cpu_bandwidth
+
 
 def write_json(path, data):
     contents = json.dumps(data, indent=2, allow_nan=False) + '\n'
@@ -69,7 +71,8 @@ def environment():
             break
     return {'toolkit_version': __version__, 'python': sys.version, 'platform': platform.platform(),
             'machine': platform.machine(), 'cpu_count': os.cpu_count(),
-            'cpu_affinity_ids': cpu_affinity_ids(), 'packages': versions,
+            'cpu_affinity_ids': cpu_affinity_ids(), 'cpu_bandwidth': cpu_bandwidth(),
+            'packages': versions,
             'source': git or {'commit': None, 'note': 'Installed distribution; no source checkout available'}}
 
 
