@@ -3409,4 +3409,422 @@ mod tests {
         assert_eq!(iommu.submit_sid(), None);
         assert_eq!(iommu.set_sid_bound(sid), Err(MapError::StreamAbort));
     }
+
+    fn overlap_cap(obj: u32, tenant: u32) -> Capability {
+        mem_cap(obj, CapRights::MEM_FULL.0, TenantId(tenant))
+    }
+
+    fn overlap_sid(chiplet: u8, tile: u16) -> StreamId {
+        StreamId::accel(ChipletId(chiplet), TileId(tile), 1)
+    }
+
+    #[test]
+    fn overlap_same_guest_pa_keeps_distinct_tenant_pas() {
+        let mut iommu = IommuMap::new();
+        let a = overlap_cap(1, 1);
+        let b = overlap_cap(2, 2);
+        let sid_a = overlap_sid(0, 2);
+        let sid_b = overlap_sid(1, 3);
+        let guest = PhysAddr(0x2000);
+        let ra = iommu
+            .map(&a, MapRequest::pin_accel(guest, 0x1000, sid_a))
+            .unwrap();
+        let rb = iommu
+            .map(&b, MapRequest::pin_accel(guest, 0x1000, sid_b))
+            .unwrap();
+        assert_ne!(ra.iova, rb.iova);
+        assert_eq!(ra.tenant, TenantId(1));
+        assert_eq!(rb.tenant, TenantId(2));
+        assert_eq!(iommu.walk(sid_a, ra.iova).unwrap().pa, guest);
+        assert_eq!(iommu.walk(sid_b, rb.iova).unwrap().pa, guest);
+        assert_eq!(
+            iommu.resolve_result(sid_a.raw(), rb.iova, None),
+            Err(MapError::WrongStream)
+        );
+        assert_eq!(
+            iommu.resolve_result(sid_b.raw(), ra.iova, None),
+            Err(MapError::WrongStream)
+        );
+        assert_eq!(
+            iommu.translate_result(sid_a.raw(), guest, Some(TenantId(2))),
+            Err(MapError::CrossTenant)
+        );
+        assert_eq!(
+            iommu.translate_result(sid_b.raw(), guest, Some(TenantId(1))),
+            Err(MapError::CrossTenant)
+        );
+        assert_eq!(
+            iommu.translate_result(sid_a.raw(), guest, Some(TenantId(1))),
+            Ok(ra.iova)
+        );
+        assert_eq!(
+            iommu.translate_result(sid_b.raw(), guest, Some(TenantId(2))),
+            Ok(rb.iova)
+        );
+    }
+
+    #[test]
+    fn overlap_foreign_resolve_cannot_observe_peer_mapping() {
+        let mut iommu = IommuMap::new();
+        let a = overlap_cap(1, 1);
+        let b = overlap_cap(2, 2);
+        let sid_a = overlap_sid(0, 2);
+        let sid_b = overlap_sid(1, 3);
+        let ra = iommu
+            .map(&a, MapRequest::pin_accel(PhysAddr(0x2000), 0x1000, sid_a))
+            .unwrap();
+        let rb = iommu
+            .map(&b, MapRequest::pin_accel(PhysAddr(0x4000), 0x1000, sid_b))
+            .unwrap();
+        assert_eq!(
+            iommu.resolve_result(sid_a.raw(), ra.iova, Some(TenantId(2))),
+            Err(MapError::CrossTenant)
+        );
+        assert_eq!(
+            iommu.resolve_result(sid_b.raw(), rb.iova, Some(TenantId(1))),
+            Err(MapError::CrossTenant)
+        );
+        assert_eq!(
+            iommu.resolve_range(sid_a.raw(), ra.iova, 0x1000, Some(TenantId(2))),
+            Err(MapError::CrossTenant)
+        );
+        assert_eq!(
+            iommu.resolve_result(sid_a.raw(), ra.iova, Some(TenantId(1))),
+            Ok(PhysAddr(0x2000))
+        );
+        assert_eq!(
+            iommu.resolve_result(sid_b.raw(), rb.iova, Some(TenantId(2))),
+            Ok(PhysAddr(0x4000))
+        );
+        assert_eq!(iommu.len(), 2);
+    }
+
+    #[test]
+    fn overlap_set_sid_latch_stays_on_owner_stream() {
+        let mut iommu = IommuMap::new();
+        let a = overlap_cap(1, 1);
+        let b = overlap_cap(2, 2);
+        let sid_a = overlap_sid(0, 2);
+        let sid_b = overlap_sid(1, 3);
+        let ra = iommu
+            .map(&a, MapRequest::pin_accel(PhysAddr(0x2000), 0x1000, sid_a))
+            .unwrap();
+        let rb = iommu
+            .map(&b, MapRequest::pin_accel(PhysAddr(0x4000), 0x1000, sid_b))
+            .unwrap();
+        iommu.set_sid(&a, sid_a).unwrap();
+        assert_eq!(iommu.submit_sid(), Some(sid_a));
+        assert_eq!(iommu.set_sid(&b, sid_a), Err(MapError::CrossTenant));
+        assert_eq!(
+            iommu.submit_sid(),
+            Some(sid_a),
+            "refused foreign SET_SID keeps the owner latch"
+        );
+        assert_eq!(
+            iommu.resolve_submit(sid_a.raw(), ra.iova, Some(TenantId(1))),
+            Ok(PhysAddr(0x2000))
+        );
+        assert_eq!(
+            iommu.resolve_submit(sid_b.raw(), rb.iova, Some(TenantId(2))),
+            Err(MapError::WrongStream)
+        );
+        iommu.set_sid(&b, sid_b).unwrap();
+        assert_eq!(iommu.submit_sid(), Some(sid_b));
+        assert_eq!(
+            iommu.resolve_submit(sid_b.raw(), rb.iova, Some(TenantId(2))),
+            Ok(PhysAddr(0x4000))
+        );
+        assert_eq!(
+            iommu.resolve_submit(sid_a.raw(), ra.iova, Some(TenantId(1))),
+            Err(MapError::WrongStream)
+        );
+        assert_eq!(iommu.walk(sid_a, ra.iova).unwrap().pa, PhysAddr(0x2000));
+        assert_eq!(iommu.walk(sid_b, rb.iova).unwrap().pa, PhysAddr(0x4000));
+    }
+
+    #[test]
+    fn overlap_sid_budget_exhaustion_leaves_peer_budget() {
+        let mut iommu = IommuMap::new();
+        let a = overlap_cap(1, 1);
+        let b = overlap_cap(2, 2);
+        for i in 0..SID_BUDGET_PER_TENANT {
+            iommu
+                .bind_stream(&a, StreamId::accel(ChipletId(0), TileId(i as u16), 1))
+                .unwrap();
+        }
+        assert_eq!(iommu.sid_budget_left(TenantId(1)), 0);
+        assert_eq!(iommu.sid_budget_left(TenantId(2)), SID_BUDGET_PER_TENANT);
+        assert_eq!(
+            iommu.bind_stream(&a, StreamId::accel(ChipletId(0), TileId(4), 1)),
+            Err(MapError::SidBudget)
+        );
+        assert_eq!(iommu.sid_budget_left(TenantId(2)), SID_BUDGET_PER_TENANT);
+        let sid_b = overlap_sid(1, 3);
+        let rb = iommu
+            .map(&b, MapRequest::pin_accel(PhysAddr(0x4000), 0x1000, sid_b))
+            .unwrap();
+        assert_eq!(iommu.tenant_sid_count(TenantId(2)), 1);
+        assert_eq!(iommu.walk(sid_b, rb.iova).unwrap().pa, PhysAddr(0x4000));
+        let sid_a = StreamId::accel(ChipletId(0), TileId(0), 1);
+        let ra = iommu
+            .map(&a, MapRequest::pin_accel(PhysAddr(0x2000), 0x1000, sid_a))
+            .unwrap();
+        assert_eq!(iommu.walk(sid_a, ra.iova).unwrap().pa, PhysAddr(0x2000));
+        assert_eq!(iommu.walk(sid_b, rb.iova).unwrap().pa, PhysAddr(0x4000));
+    }
+
+    #[test]
+    fn overlap_flr_drops_only_owner_ste_pins_and_atc() {
+        let mut iommu = IommuMap::new();
+        let a = overlap_cap(1, 1);
+        let b = overlap_cap(2, 2);
+        let sid_a = overlap_sid(0, 2);
+        let sid_b = overlap_sid(1, 3);
+        let ra = iommu
+            .map(&a, MapRequest::pin_accel(PhysAddr(0x2000), 0x1000, sid_a))
+            .unwrap();
+        let rb = iommu
+            .map(&b, MapRequest::pin_accel(PhysAddr(0x4000), 0x1000, sid_b))
+            .unwrap();
+        assert_eq!(iommu.resolve_ats(sid_a.raw(), ra.iova).unwrap().0, 0x2000);
+        assert_eq!(iommu.resolve_ats(sid_b.raw(), rb.iova).unwrap().0, 0x4000);
+        iommu.set_sid(&b, sid_b).unwrap();
+        let b_budget = iommu.sid_budget_left(TenantId(2));
+        iommu.flr(sid_a).unwrap();
+        assert_eq!(iommu.stream_state(sid_a), StreamState::Unbound);
+        assert_eq!(iommu.walk(sid_a, ra.iova), Err(MapError::StreamAbort));
+        assert!(iommu.is_bound(sid_b));
+        assert_eq!(iommu.walk(sid_b, rb.iova).unwrap().pa, PhysAddr(0x4000));
+        assert_eq!(iommu.resolve_ats(sid_b.raw(), rb.iova).unwrap().0, 0x4000);
+        assert_eq!(iommu.sid_budget_left(TenantId(1)), SID_BUDGET_PER_TENANT);
+        assert_eq!(iommu.sid_budget_left(TenantId(2)), b_budget);
+        assert_eq!(iommu.submit_sid(), Some(sid_b));
+        assert_eq!(
+            iommu.resolve_submit(sid_b.raw(), rb.iova, Some(TenantId(2))),
+            Ok(PhysAddr(0x4000))
+        );
+        assert_eq!(iommu.len(), 1);
+        assert_eq!(
+            iommu.region_at_iova(rb.iova).map(|r| r.tenant),
+            Some(TenantId(2))
+        );
+    }
+
+    #[test]
+    fn overlap_sid_invalidate_keeps_peer_atc_hits() {
+        let mut iommu = IommuMap::new();
+        let a = overlap_cap(1, 1);
+        let b = overlap_cap(2, 2);
+        let sid_a = overlap_sid(0, 2);
+        let sid_b = overlap_sid(1, 3);
+        let ra = iommu
+            .map(&a, MapRequest::pin_accel(PhysAddr(0x2000), 0x1000, sid_a))
+            .unwrap();
+        let rb = iommu
+            .map(&b, MapRequest::pin_accel(PhysAddr(0x4000), 0x1000, sid_b))
+            .unwrap();
+        assert_eq!(iommu.resolve_ats(sid_a.raw(), ra.iova).unwrap().0, 0x2000);
+        assert_eq!(iommu.resolve_ats(sid_b.raw(), rb.iova).unwrap().0, 0x4000);
+        assert_eq!(iommu.atc_len(), 2);
+        let hits_before = iommu.atc_hits();
+        let dropped = iommu.invalidate(InvCmd::Tlbi { sid: Some(sid_a) }).unwrap();
+        assert_eq!(dropped, 1);
+        assert_eq!(iommu.atc_len(), 1);
+        assert_eq!(iommu.resolve_ats(sid_b.raw(), rb.iova).unwrap().0, 0x4000);
+        assert_eq!(iommu.atc_hits(), hits_before + 1);
+        assert_eq!(iommu.resolve_ats(sid_a.raw(), ra.iova).unwrap().0, 0x2000);
+        assert_eq!(iommu.walk(sid_b, rb.iova).unwrap().pa, PhysAddr(0x4000));
+        let dropped_ste = iommu.invalidate(InvCmd::CfgSte { sid: sid_a }).unwrap();
+        assert_eq!(dropped_ste, 1);
+        assert_eq!(iommu.resolve_ats(sid_b.raw(), rb.iova).unwrap().0, 0x4000);
+        assert_eq!(iommu.atc_hits(), hits_before + 2);
+    }
+
+    #[test]
+    fn overlap_shared_map_table_full_is_max_maps_bound() {
+        let mut iommu = IommuMap::new();
+        let a = overlap_cap(1, 1);
+        let b = overlap_cap(2, 2);
+        let sid_a = overlap_sid(0, 2);
+        let sid_b = overlap_sid(1, 3);
+        let mut pins_a = [PhysAddr(0); MAX_MAPS / 2];
+        let mut pins_b = [PhysAddr(0); MAX_MAPS / 2];
+        for i in 0..(MAX_MAPS / 2) {
+            let pa_a = PhysAddr(0x1000 + (i as u64) * 0x2000);
+            let pa_b = PhysAddr(0x10_0000 + (i as u64) * 0x2000);
+            pins_a[i] = iommu
+                .map(&a, MapRequest::pin_accel(pa_a, 0x1000, sid_a))
+                .unwrap()
+                .iova;
+            pins_b[i] = iommu
+                .map(&b, MapRequest::pin_accel(pa_b, 0x1000, sid_b))
+                .unwrap()
+                .iova;
+        }
+        assert_eq!(iommu.len(), MAX_MAPS);
+        assert_eq!(
+            iommu.map(
+                &a,
+                MapRequest::pin_accel(PhysAddr(0x20_0000), 0x1000, sid_a)
+            ),
+            Err(MapError::TableFull)
+        );
+        assert_eq!(
+            iommu.map(
+                &b,
+                MapRequest::pin_accel(PhysAddr(0x30_0000), 0x1000, sid_b)
+            ),
+            Err(MapError::TableFull)
+        );
+        assert_eq!(iommu.walk(sid_a, pins_a[0]).unwrap().pa, PhysAddr(0x1000));
+        assert_eq!(
+            iommu.walk(sid_b, pins_b[0]).unwrap().pa,
+            PhysAddr(0x10_0000)
+        );
+        iommu.unmap(&a, pins_a[0]).unwrap();
+        let reused = iommu
+            .map(
+                &b,
+                MapRequest::pin_accel(PhysAddr(0x30_0000), 0x1000, sid_b),
+            )
+            .unwrap();
+        assert_eq!(
+            iommu.walk(sid_b, reused.iova).unwrap().pa,
+            PhysAddr(0x30_0000)
+        );
+        assert_eq!(
+            iommu.walk(sid_b, pins_b[0]).unwrap().pa,
+            PhysAddr(0x10_0000)
+        );
+        assert_eq!(iommu.walk(sid_a, pins_a[1]).unwrap().pa, PhysAddr(0x3000));
+    }
+
+    #[test]
+    fn overlap_shared_ste_table_full_is_max_stes_bound() {
+        let mut iommu = IommuMap::new();
+        let a = overlap_cap(1, 1);
+        let b = overlap_cap(2, 2);
+        let c = overlap_cap(3, 3);
+        let mut sids_a = [StreamId(0); SID_BUDGET_PER_TENANT];
+        let mut sids_b = [StreamId(0); SID_BUDGET_PER_TENANT];
+        for i in 0..SID_BUDGET_PER_TENANT {
+            sids_a[i] = StreamId::accel(ChipletId(0), TileId(i as u16), 1);
+            sids_b[i] = StreamId::accel(ChipletId(1), TileId(i as u16), 1);
+            iommu.bind_stream(&a, sids_a[i]).unwrap();
+            iommu.bind_stream(&b, sids_b[i]).unwrap();
+        }
+        assert_eq!(iommu.ste_count(), MAX_STES);
+        assert_eq!(
+            iommu.bind_stream(&c, StreamId::accel(ChipletId(2), TileId(0), 1)),
+            Err(MapError::TableFull)
+        );
+        let ra = iommu
+            .map(
+                &a,
+                MapRequest::pin_accel(PhysAddr(0x2000), 0x1000, sids_a[0]),
+            )
+            .unwrap();
+        let rb = iommu
+            .map(
+                &b,
+                MapRequest::pin_accel(PhysAddr(0x4000), 0x1000, sids_b[0]),
+            )
+            .unwrap();
+        assert_eq!(iommu.walk(sids_a[0], ra.iova).unwrap().pa, PhysAddr(0x2000));
+        assert_eq!(iommu.walk(sids_b[0], rb.iova).unwrap().pa, PhysAddr(0x4000));
+        iommu.flr(sids_a[0]).unwrap();
+        iommu
+            .bind_stream(&c, StreamId::accel(ChipletId(2), TileId(0), 1))
+            .unwrap();
+        assert_eq!(iommu.walk(sids_b[0], rb.iova).unwrap().pa, PhysAddr(0x4000));
+        assert_eq!(iommu.ste_count(), MAX_STES);
+    }
+
+    #[test]
+    fn overlap_atc_eviction_does_not_corrupt_peer_walks() {
+        let mut iommu = IommuMap::new();
+        let a = overlap_cap(1, 1);
+        let b = overlap_cap(2, 2);
+        let sid_a = overlap_sid(0, 2);
+        let sid_b = overlap_sid(1, 3);
+        let mut pins_a = [PhysAddr(0); MAX_MAPS / 2];
+        let mut pins_b = [PhysAddr(0); MAX_MAPS / 2];
+        for i in 0..(MAX_MAPS / 2) {
+            pins_a[i] = iommu
+                .map(
+                    &a,
+                    MapRequest::pin_accel(PhysAddr(0x1000 + (i as u64) * 0x2000), 0x1000, sid_a),
+                )
+                .unwrap()
+                .iova;
+            pins_b[i] = iommu
+                .map(
+                    &b,
+                    MapRequest::pin_accel(PhysAddr(0x10_0000 + (i as u64) * 0x2000), 0x1000, sid_b),
+                )
+                .unwrap()
+                .iova;
+        }
+        for (iova_a, iova_b) in pins_a.iter().zip(pins_b.iter()) {
+            iommu.resolve_ats(sid_a.raw(), *iova_a).unwrap();
+            iommu.resolve_ats(sid_b.raw(), *iova_b).unwrap();
+        }
+        assert_eq!(iommu.atc_len(), MAX_ATC);
+        iommu.unmap(&a, pins_a[0]).unwrap();
+        let replacement = iommu
+            .map(
+                &a,
+                MapRequest::pin_accel(PhysAddr(0x20_0000), 0x1000, sid_a),
+            )
+            .unwrap();
+        assert_eq!(
+            iommu.resolve_ats(sid_a.raw(), replacement.iova).unwrap().0,
+            0x20_0000
+        );
+        assert_eq!(iommu.atc_len(), MAX_ATC);
+        for (i, iova) in pins_a.iter().enumerate().skip(1) {
+            assert_eq!(
+                iommu.walk(sid_a, *iova).unwrap().pa,
+                PhysAddr(0x1000 + (i as u64) * 0x2000)
+            );
+        }
+        for (i, iova) in pins_b.iter().enumerate() {
+            assert_eq!(
+                iommu.walk(sid_b, *iova).unwrap().pa,
+                PhysAddr(0x10_0000 + (i as u64) * 0x2000)
+            );
+            assert_eq!(
+                iommu.resolve_result(sid_b.raw(), *iova, Some(TenantId(2))),
+                Ok(PhysAddr(0x10_0000 + (i as u64) * 0x2000))
+            );
+        }
+    }
+
+    #[test]
+    fn overlap_unbind_stage2_faults_only_owner_ste() {
+        let mut iommu = IommuMap::new();
+        let a = overlap_cap(1, 1);
+        let b = overlap_cap(2, 2);
+        let sid_a = overlap_sid(0, 2);
+        let sid_b = overlap_sid(1, 3);
+        iommu.bind_nested(&a, sid_a).unwrap();
+        iommu.bind_nested(&b, sid_b).unwrap();
+        let ra = iommu
+            .map(&a, MapRequest::pin_accel(PhysAddr(0x5000), 0x1000, sid_a))
+            .unwrap();
+        let rb = iommu
+            .map(&b, MapRequest::pin_accel(PhysAddr(0x7000), 0x1000, sid_b))
+            .unwrap();
+        assert_eq!(iommu.walk(sid_a, ra.iova).unwrap().pa, PhysAddr(0x5000));
+        assert_eq!(iommu.walk(sid_b, rb.iova).unwrap().pa, PhysAddr(0x7000));
+        iommu.unbind_stage2(sid_a).unwrap();
+        assert_eq!(iommu.walk(sid_a, ra.iova), Err(MapError::Stage2Fault));
+        assert!(iommu.is_bound(sid_a));
+        assert_eq!(iommu.walk(sid_b, rb.iova).unwrap().pa, PhysAddr(0x7000));
+        assert_eq!(
+            iommu.resolve_result(sid_b.raw(), rb.iova, Some(TenantId(2))),
+            Ok(PhysAddr(0x7000))
+        );
+        assert_eq!(iommu.len(), 2);
+    }
 }
