@@ -76,6 +76,12 @@ Keep the same CPU placement for compared runs and inspect
 `environment.cpu_affinity_ids` in `result.json`. This is the calling thread's
 allowed logical CPU set at environment capture (`null` when unavailable).
 It does not record where every invocation ran, reserve CPUs or describe quota.
+Compare `environment.cpu_bandwidth` separately. On a supported Linux cgroup v2
+layout it captures the tightest quota and period from the calling thread's
+visible cgroups, in microseconds, or reports no visible finite cap.
+An unavailable reading is not an unlimited
+budget. This snapshot cannot see hidden ancestors or show actual throttling,
+CPU entitlement, or how the quota was shared with other processes.
 
 ## 3. Preserve the supported boot and admission contracts
 
