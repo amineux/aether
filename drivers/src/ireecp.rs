@@ -31,7 +31,7 @@ use aether_core::fence::{Fence, FenceId, Timeline};
 use aether_core::iommu::{IommuMap, MapError, MapRequest, StreamId};
 use aether_core::partition::{PartitionError, PartitionId};
 use aether_core::space::{FabricAddr, Place};
-use aether_core::types::{ChipletId, PhysAddr, TileId};
+use aether_core::types::{ChipletId, PhysAddr, TenantId, TileId};
 use aether_hal::{AccelDevice, AccelInfo, HalError, ACCEL_BACKEND_IREE_SHAPED};
 
 /// Packet magic (`AE7E` + IREE-shaped `1EE1`). Distinct from `CpCmd` `0xAE7E0C01`.
@@ -299,18 +299,19 @@ impl IreeHalCmd {
             return Ok(Self::empty_from(job, nouns));
         }
         crate::packet_layout::check(job)?;
+        let tenant = Some(TenantId(job.tenant));
         let a = iommu
-            .translate_result(sid.raw(), job.a, None)
+            .translate_result(sid.raw(), job.a, tenant)
             .map_err(map_hal_error)?;
         let b = iommu
-            .translate_result(sid.raw(), job.b, None)
+            .translate_result(sid.raw(), job.b, tenant)
             .map_err(map_hal_error)?;
         let c = iommu
-            .translate_result(sid.raw(), job.c, None)
+            .translate_result(sid.raw(), job.c, tenant)
             .map_err(map_hal_error)?;
         let bias = if job.bias.0 != 0 {
             iommu
-                .translate_result(sid.raw(), job.bias, None)
+                .translate_result(sid.raw(), job.bias, tenant)
                 .map_err(map_hal_error)?
         } else {
             PhysAddr(0)
@@ -340,7 +341,7 @@ impl IreeHalCmd {
         ] {
             if len != 0
                 && iommu
-                    .resolve_range(sid.raw(), iova, len, None)
+                    .resolve_range(sid.raw(), iova, len, tenant)
                     .map_err(|_| HalError::Fault)?
                     != guest
             {
@@ -532,17 +533,47 @@ impl<M: DmaView> IreeShapedCp<M> {
 
     fn arm_set_sid(&mut self, job: &AccelJobDesc) -> Result<StreamId, HalError> {
         if job.op == AccelOp::Nop {
-            return Ok(self
+            let sid = self
                 .iommu
                 .submit_sid()
-                .unwrap_or_else(|| stream_for_job(job)));
+                .unwrap_or_else(|| stream_for_job(job));
+            self.require_bound_sid_tenant(sid, job.tenant)?;
+            return Ok(sid);
         }
         if let Some(sid) = self.iommu.submit_sid() {
+            self.require_bound_sid_tenant(sid, job.tenant)?;
             return Ok(sid);
         }
         let sid = stream_for_job(job);
+        // Check ownership before arming so a foreign submit cannot steal or
+        // clear another tenant's SET_SID latch.
+        self.require_bound_sid_tenant(sid, job.tenant)?;
         self.iommu.set_sid_bound(sid).map_err(map_hal_error)?;
         Ok(sid)
+    }
+
+    /// Bound streams keep the tenant recorded at bind. A job whose tenant
+    /// does not own that STE is refused; unbound SIDs stay a later abort.
+    fn require_bound_sid_tenant(&self, sid: StreamId, tenant: u32) -> Result<(), HalError> {
+        if !self.iommu.is_bound(sid) {
+            return Ok(());
+        }
+        match self
+            .iommu
+            .resolve_result(sid.raw(), PhysAddr(0), Some(TenantId(tenant)))
+        {
+            Err(MapError::CrossTenant) => Err(HalError::Fault),
+            _ => Ok(()),
+        }
+    }
+
+    fn restore_submit_sid(&mut self, prev: Option<StreamId>) {
+        match prev {
+            Some(sid) => {
+                let _ = self.iommu.set_sid_bound(sid);
+            }
+            None => self.iommu.clear_submit_sid(),
+        }
     }
 
     pub fn map_with_cap(
@@ -600,6 +631,7 @@ impl<M: DmaView> IreeShapedCp<M> {
         let cmd = IreeHalCmd::from_le_bytes(cmd.to_le_bytes())?;
         let op = cmd.decode_op()?;
         self.validate_dispatch(&cmd, job)?;
+        self.require_bound_sid_tenant(StreamId::from_raw(cmd.stream_id), job.tenant)?;
         if op != AccelOp::Nop {
             self.iommu
                 .set_sid_bound(StreamId::from_raw(cmd.stream_id))
@@ -687,7 +719,8 @@ impl<M: DmaView> IreeShapedCp<M> {
             }
         };
         if op != AccelOp::Nop
-            && (self.validate_dispatch(&cmd, &job).is_err() || self.smmu_walk(&cmd).is_err())
+            && (self.validate_dispatch(&cmd, &job).is_err()
+                || self.smmu_walk(&cmd, TenantId(job.tenant)).is_err())
         {
             self.iommu.clear_submit_sid();
             let cpl = Completion {
@@ -736,9 +769,10 @@ impl<M: DmaView> IreeShapedCp<M> {
         pa.op = op;
         // validate_dispatch has bound the image to this template. Resolve
         // every advertised byte again before using a single guest-PA base.
+        let tenant = Some(TenantId(job.tenant));
         let resolve = |offset: u64, length: u32| {
             self.iommu
-                .resolve_range(cmd.stream_id, PhysAddr(offset), u64::from(length), None)
+                .resolve_range(cmd.stream_id, PhysAddr(offset), u64::from(length), tenant)
                 .ok()
         };
         pa.a = resolve(cmd.binding0_offset, cmd.binding0_length)?;
@@ -750,23 +784,24 @@ impl<M: DmaView> IreeShapedCp<M> {
         Some(pa)
     }
 
-    fn smmu_walk(&self, cmd: &IreeHalCmd) -> Result<(), HalError> {
+    fn smmu_walk(&self, cmd: &IreeHalCmd, tenant: TenantId) -> Result<(), HalError> {
+        let tenant = Some(tenant);
         let _ = self
             .iommu
-            .resolve_submit(cmd.stream_id, PhysAddr(cmd.binding0_offset), None)
+            .resolve_submit(cmd.stream_id, PhysAddr(cmd.binding0_offset), tenant)
             .map_err(map_hal_error)?;
         let _ = self
             .iommu
-            .resolve_submit(cmd.stream_id, PhysAddr(cmd.binding1_offset), None)
+            .resolve_submit(cmd.stream_id, PhysAddr(cmd.binding1_offset), tenant)
             .map_err(map_hal_error)?;
         let _ = self
             .iommu
-            .resolve_submit(cmd.stream_id, PhysAddr(cmd.binding2_offset), None)
+            .resolve_submit(cmd.stream_id, PhysAddr(cmd.binding2_offset), tenant)
             .map_err(map_hal_error)?;
         if cmd.binding_count >= 4 && cmd.binding3_offset != 0 {
             let _ = self
                 .iommu
-                .resolve_submit(cmd.stream_id, PhysAddr(cmd.binding3_offset), None)
+                .resolve_submit(cmd.stream_id, PhysAddr(cmd.binding3_offset), tenant)
                 .map_err(map_hal_error)?;
         }
         Ok(())
@@ -810,18 +845,25 @@ impl<M: DmaView> AccelDevice for IreeShapedCp<M> {
         if self.doorbell || self.mailbox.is_some() {
             return Err(HalError::Busy);
         }
-        let sid = self.arm_set_sid(job)?;
+        let prev = self.iommu.submit_sid();
+        let sid = match self.arm_set_sid(job) {
+            Ok(sid) => sid,
+            Err(e) => {
+                self.restore_submit_sid(prev);
+                return Err(e);
+            }
+        };
         let nouns = IreeHalNouns::from_job(job);
         let cmd = match IreeHalCmd::pack_on(job, &self.iommu, &nouns, sid) {
             Ok(cmd) => cmd,
             Err(e) => {
-                self.iommu.clear_submit_sid();
+                self.restore_submit_sid(prev);
                 return Err(e);
             }
         };
         let result = self.submit_hal(cmd, job);
         if result.is_err() {
-            self.iommu.clear_submit_sid();
+            self.restore_submit_sid(prev);
         }
         result
     }
@@ -1727,5 +1769,342 @@ mod tests {
         assert_eq!(d.last_cmd().unwrap().stream_id, sid_b.raw());
         assert_eq!(i32::from_le_bytes(backing[32..36].try_into().unwrap()), 19);
         assert_eq!(i32::from_le_bytes(backing[288..292].try_into().unwrap()), 9);
+    }
+
+    fn tenant_cap(obj: u32, tenant: u32) -> Capability {
+        Capability::new(CapKind::Memory, CapRights::MEM_FULL, obj, TenantId(tenant))
+            .with_generation(1)
+    }
+
+    fn table_snapshot(d: &IreeShapedCp<SliceMem<'_>>) -> String {
+        format!("{:?}", d.iommu)
+    }
+
+    fn c_word(d: &IreeShapedCp<SliceMem<'_>>, off: usize) -> i32 {
+        i32::from_le_bytes(d.mem.bytes[off..off + 4].try_into().unwrap())
+    }
+
+    #[test]
+    fn unmap_with_cap_refuses_another_tenant_and_keeps_the_pin() {
+        let (mut backing, mut job) = matmul_backing();
+        job.place = job.place.with_tile(2);
+        let sid = stream_for_job(&job);
+        let owner = tenant_cap(1, 1);
+        let foreign = tenant_cap(2, 2);
+        let mem = SliceMem {
+            base: PhysAddr(0),
+            bytes: &mut backing,
+        };
+        let mut d = IreeShapedCp::new(mem);
+        let iova = d
+            .map_with_cap(&owner, MapRequest::pin_accel(PhysAddr(0), 256, sid))
+            .unwrap();
+        let before = table_snapshot(&d);
+        assert_eq!(
+            d.unmap_with_cap(&foreign, iova),
+            Err(HalError::Fault),
+            "CrossTenant surfaces as Fault"
+        );
+        assert_eq!(table_snapshot(&d), before);
+        assert_eq!(
+            d.translate_stream(sid.raw(), PhysAddr(0)),
+            Some(iova),
+            "foreign unmap left the pin mapped"
+        );
+        assert_eq!(
+            d.unmap(iova),
+            Err(HalError::NoMemoryCap),
+            "tenant-less AccelDevice::unmap is refused"
+        );
+        assert_eq!(table_snapshot(&d), before);
+        assert_eq!(d.unmap_with_cap(&owner, iova), Ok(()));
+        assert_eq!(d.translate_stream(sid.raw(), PhysAddr(0)), None);
+        assert!(d.iommu.is_empty());
+        assert_eq!(
+            d.unmap_with_cap(&owner, iova),
+            Err(HalError::Fault),
+            "a second unmap is NotMapped -> Fault"
+        );
+    }
+
+    #[test]
+    fn foreign_tenant_cannot_bind_or_map_on_bound_sid() {
+        let mut backing = [0u8; 16];
+        let owner = tenant_cap(1, 1);
+        let foreign = tenant_cap(2, 2);
+        let sid = StreamId::accel(ChipletId(0), TileId(2), IREE_SSID);
+        let other = StreamId::accel(ChipletId(1), TileId(3), IREE_SSID);
+        let mem = SliceMem {
+            base: PhysAddr(0),
+            bytes: &mut backing,
+        };
+        let mut d = IreeShapedCp::new(mem);
+        let iova = d
+            .map_with_cap(&owner, MapRequest::pin_accel(PhysAddr(0), 16, sid))
+            .unwrap();
+        let before = table_snapshot(&d);
+        assert_eq!(d.bind_stream(&foreign, sid).unwrap_err(), HalError::Fault);
+        assert_eq!(
+            d.map_with_cap(&foreign, MapRequest::pin_accel(PhysAddr(0), 16, sid))
+                .unwrap_err(),
+            HalError::Fault
+        );
+        assert_eq!(table_snapshot(&d), before);
+        assert_eq!(d.iommu.stream_state(sid), StreamState::Bound);
+        assert_eq!(d.translate_stream(sid.raw(), PhysAddr(0)), Some(iova));
+        assert_eq!(
+            d.translate_stream(other.raw(), PhysAddr(0)),
+            None,
+            "peer SID does not observe the owner pin"
+        );
+        d.map_with_cap(&foreign, MapRequest::pin_accel(PhysAddr(0), 16, other))
+            .unwrap();
+        assert_eq!(d.translate_stream(sid.raw(), PhysAddr(0)), Some(iova));
+        assert!(d.translate_stream(other.raw(), PhysAddr(0)).is_some());
+    }
+
+    #[test]
+    fn unmap_of_interior_iova_still_requires_the_owner() {
+        let mut backing = [0u8; 16];
+        let owner = tenant_cap(1, 1);
+        let foreign = tenant_cap(2, 2);
+        let sid = StreamId::accel(ChipletId(0), TileId(2), IREE_SSID);
+        let mem = SliceMem {
+            base: PhysAddr(0),
+            bytes: &mut backing,
+        };
+        let mut d = IreeShapedCp::new(mem);
+        let iova = d
+            .map_with_cap(&owner, MapRequest::pin_accel(PhysAddr(0), 16, sid))
+            .unwrap();
+        let interior = PhysAddr(iova.0 + 8);
+        let before = table_snapshot(&d);
+        assert_eq!(d.unmap_with_cap(&foreign, interior), Err(HalError::Fault));
+        assert_eq!(table_snapshot(&d), before);
+        assert_eq!(d.unmap_with_cap(&owner, interior), Ok(()));
+        assert!(d.iommu.is_empty());
+    }
+
+    #[test]
+    fn unmap_requires_memory_map_cap_and_leaves_the_pin() {
+        let mut backing = [0u8; 16];
+        let owner = tenant_cap(1, 1);
+        let sid = StreamId::accel(ChipletId(0), TileId(2), IREE_SSID);
+        let mem = SliceMem {
+            base: PhysAddr(0),
+            bytes: &mut backing,
+        };
+        let mut d = IreeShapedCp::new(mem);
+        let iova = d
+            .map_with_cap(&owner, MapRequest::pin_accel(PhysAddr(0), 16, sid))
+            .unwrap();
+        let before = table_snapshot(&d);
+        let read_only = Capability::new(
+            CapKind::Memory,
+            CapRights(CapRights::READ | CapRights::WRITE),
+            1,
+            TenantId(1),
+        )
+        .with_generation(1);
+        let endpoint = Capability::new(CapKind::Endpoint, CapRights::MEM_FULL, 1, TenantId(1))
+            .with_generation(1);
+        assert_eq!(
+            d.unmap_with_cap(&read_only, iova),
+            Err(HalError::NoMemoryCap)
+        );
+        assert_eq!(
+            d.unmap_with_cap(&endpoint, iova),
+            Err(HalError::NoMemoryCap)
+        );
+        assert_eq!(table_snapshot(&d), before);
+        assert_eq!(d.translate_stream(sid.raw(), PhysAddr(0)), Some(iova));
+        assert_eq!(d.unmap_with_cap(&owner, iova), Ok(()));
+    }
+
+    #[test]
+    fn foreign_tenant_submit_cannot_dma_owner_pins() {
+        let (mut backing, mut job_a) = matmul_backing();
+        job_a.place = job_a.place.with_tile(2);
+        backing[32..48].fill(0);
+        let sid = stream_for_job(&job_a);
+        let mut job_b = job_a;
+        job_b.tenant = 2;
+        let owner = tenant_cap(1, 1);
+        let mem = SliceMem {
+            base: PhysAddr(0),
+            bytes: &mut backing,
+        };
+        let mut d = IreeShapedCp::new(mem);
+        d.map_with_cap(&owner, MapRequest::pin_accel(PhysAddr(0), 256, sid))
+            .unwrap();
+        let before = table_snapshot(&d);
+        assert_eq!(d.submit(&job_b).unwrap_err(), HalError::Fault);
+        assert_eq!(table_snapshot(&d), before);
+        assert!(d.iommu.submit_sid().is_none());
+        assert!(!d.doorbell_pending());
+        assert!(d.last_cmd().is_none());
+        assert_eq!(d.service(), None);
+        assert_eq!(c_word(&d, 32), 0);
+        d.submit(&job_a).unwrap();
+        assert_eq!(d.service().unwrap().status, 0);
+        assert_eq!(c_word(&d, 32), 19);
+    }
+
+    #[test]
+    fn armed_set_sid_is_not_reusable_by_another_tenant() {
+        use aether_core::space::{MemorySpace, Place};
+        let (mut backing, mut job_a) = matmul_backing();
+        job_a.place = job_a.place.with_tile(2);
+        backing[32..48].fill(0);
+        let sid_a = stream_for_job(&job_a);
+        let mut job_b = job_a;
+        job_b.tenant = 2;
+        job_b.place = Place::new(ChipletId(1), MemorySpace::Host).with_tile(3);
+        let owner = tenant_cap(1, 1);
+        let mem = SliceMem {
+            base: PhysAddr(0),
+            bytes: &mut backing,
+        };
+        let mut d = IreeShapedCp::new(mem);
+        d.map_with_cap(&owner, MapRequest::pin_accel(PhysAddr(0), 256, sid_a))
+            .unwrap();
+        d.set_sid(&owner, sid_a).unwrap();
+        assert_eq!(d.iommu.submit_sid(), Some(sid_a));
+        assert_eq!(d.submit(&job_b).unwrap_err(), HalError::Fault);
+        assert_eq!(d.iommu.submit_sid(), Some(sid_a));
+        assert!(!d.doorbell_pending());
+        assert_eq!(c_word(&d, 32), 0);
+        d.submit(&job_a).unwrap();
+        assert_eq!(d.last_cmd().unwrap().stream_id, sid_a.raw());
+        assert_eq!(d.service().unwrap().status, 0);
+        assert_eq!(c_word(&d, 32), 19);
+    }
+
+    #[test]
+    fn refused_foreign_submit_keeps_owner_submit_sid() {
+        let (mut backing, mut job_a) = matmul_backing();
+        job_a.place = job_a.place.with_tile(2);
+        let sid_a = stream_for_job(&job_a);
+        let mut job_b =
+            AccelJobDesc::matmul_i32(2, 2, 2, PhysAddr(256), PhysAddr(272), PhysAddr(288), 2);
+        job_b.place = job_b.place.with_tile(2);
+        let owner = tenant_cap(1, 1);
+        let foreign = tenant_cap(2, 2);
+        let mem = SliceMem {
+            base: PhysAddr(0),
+            bytes: &mut backing,
+        };
+        let mut d = IreeShapedCp::new(mem);
+        d.map_with_cap(&owner, MapRequest::pin_accel(PhysAddr(0), 256, sid_a))
+            .unwrap();
+        d.set_sid(&owner, sid_a).unwrap();
+        assert_eq!(d.set_sid(&foreign, sid_a).unwrap_err(), HalError::Fault);
+        assert_eq!(d.iommu.submit_sid(), Some(sid_a));
+        assert_eq!(d.submit(&job_b).unwrap_err(), HalError::Fault);
+        assert_eq!(
+            d.iommu.submit_sid(),
+            Some(sid_a),
+            "a refused foreign submit must not clear the owner latch"
+        );
+        d.submit(&job_a).unwrap();
+        assert_eq!(d.service().unwrap().status, 0);
+        assert_eq!(c_word(&d, 32), 19);
+    }
+
+    #[test]
+    fn busy_mailbox_refuses_second_tenant_without_dropping_first_job() {
+        use aether_core::space::{MemorySpace, Place};
+        let mut backing = [0u8; 512];
+        for (i, v) in [1i32, 2, 3, 4].iter().enumerate() {
+            backing[i * 4..i * 4 + 4].copy_from_slice(&v.to_le_bytes());
+        }
+        for (i, v) in [5i32, 6, 7, 8].iter().enumerate() {
+            backing[16 + i * 4..16 + i * 4 + 4].copy_from_slice(&v.to_le_bytes());
+        }
+        for (i, v) in [1i32, 0, 0, 1].iter().enumerate() {
+            backing[256 + i * 4..256 + i * 4 + 4].copy_from_slice(&v.to_le_bytes());
+        }
+        for (i, v) in [9i32, 10, 11, 12].iter().enumerate() {
+            backing[272 + i * 4..272 + i * 4 + 4].copy_from_slice(&v.to_le_bytes());
+        }
+        let mut job_a =
+            AccelJobDesc::matmul_i32(2, 2, 2, PhysAddr(0), PhysAddr(16), PhysAddr(32), 1);
+        job_a.place = job_a.place.with_tile(2);
+        let mut job_b =
+            AccelJobDesc::matmul_i32(2, 2, 2, PhysAddr(256), PhysAddr(272), PhysAddr(288), 2);
+        job_b.place = Place::new(ChipletId(1), MemorySpace::Host).with_tile(3);
+        let cap_a = tenant_cap(21, 1);
+        let cap_b = tenant_cap(22, 2);
+        let sid_a = stream_for_job(&job_a);
+        let sid_b = stream_for_job(&job_b);
+        let mem = SliceMem {
+            base: PhysAddr(0),
+            bytes: &mut backing,
+        };
+        let mut d = IreeShapedCp::new(mem);
+        let iova_a = d
+            .map_with_cap(&cap_a, MapRequest::pin_accel(PhysAddr(0), 256, sid_a))
+            .unwrap();
+        d.map_with_cap(&cap_b, MapRequest::pin_accel(PhysAddr(256), 256, sid_b))
+            .unwrap();
+        d.submit(&job_a).unwrap();
+        assert!(d.doorbell_pending());
+        assert_eq!(d.submit(&job_b).unwrap_err(), HalError::Busy);
+        assert_eq!(d.last_cmd().unwrap().stream_id, sid_a.raw());
+        assert_eq!(
+            d.unmap_with_cap(&cap_b, iova_a),
+            Err(HalError::Fault),
+            "B cannot retire A's pin while A's job is queued"
+        );
+        assert_eq!(d.service().unwrap().status, 0);
+        assert_eq!(c_word(&d, 32), 19);
+        assert_eq!(c_word(&d, 288), 0);
+        d.poll();
+        d.submit(&job_b).unwrap();
+        assert_eq!(d.service().unwrap().status, 0);
+        assert_eq!(c_word(&d, 288), 9);
+        assert_eq!(c_word(&d, 32), 19);
+    }
+
+    #[test]
+    fn peer_unmap_and_submit_leave_the_other_tenant_mapping() {
+        use aether_core::space::{MemorySpace, Place};
+        let mut backing = [0u8; 512];
+        let mut job_a =
+            AccelJobDesc::matmul_i32(2, 2, 2, PhysAddr(0), PhysAddr(16), PhysAddr(32), 1);
+        job_a.place = job_a.place.with_tile(2);
+        let mut job_b =
+            AccelJobDesc::matmul_i32(2, 2, 2, PhysAddr(256), PhysAddr(272), PhysAddr(288), 2);
+        job_b.place = Place::new(ChipletId(1), MemorySpace::Host).with_tile(3);
+        let cap_a = tenant_cap(21, 1);
+        let cap_b = tenant_cap(22, 2);
+        let sid_a = stream_for_job(&job_a);
+        let sid_b = stream_for_job(&job_b);
+        let mem = SliceMem {
+            base: PhysAddr(0),
+            bytes: &mut backing,
+        };
+        let mut d = IreeShapedCp::new(mem);
+        let iova_a = d
+            .map_with_cap(&cap_a, MapRequest::pin_accel(PhysAddr(0), 256, sid_a))
+            .unwrap();
+        let iova_b = d
+            .map_with_cap(&cap_b, MapRequest::pin_accel(PhysAddr(256), 256, sid_b))
+            .unwrap();
+        assert_eq!(d.unmap_with_cap(&cap_a, iova_b), Err(HalError::Fault));
+        assert_eq!(d.translate_stream(sid_b.raw(), PhysAddr(256)), Some(iova_b));
+        assert_eq!(d.unmap_with_cap(&cap_b, iova_b), Ok(()));
+        assert_eq!(d.translate_stream(sid_a.raw(), PhysAddr(0)), Some(iova_a));
+        assert_eq!(d.translate_stream(sid_b.raw(), PhysAddr(256)), None);
+        assert_eq!(d.iommu.len(), 1);
+        d.map_with_cap(&cap_b, MapRequest::pin_accel(PhysAddr(256), 256, sid_b))
+            .unwrap();
+        let mut stolen = job_a;
+        stolen.tenant = 2;
+        assert_eq!(d.submit(&stolen).unwrap_err(), HalError::Fault);
+        assert_eq!(d.translate_stream(sid_a.raw(), PhysAddr(0)), Some(iova_a));
+        assert!(d.translate_stream(sid_b.raw(), PhysAddr(256)).is_some());
+        d.submit(&job_a).unwrap();
+        assert_eq!(d.last_cmd().unwrap().stream_id, sid_a.raw());
     }
 }
