@@ -7,6 +7,7 @@ import shutil
 import sys
 
 from .common import atomic_text, digest, environment, run_process, write_json
+from .cpu_quota import throttle_delta, throttle_snapshot
 from .report import render
 from .scenario import DEFAULT, read_json, validate
 from .worker import LIMITS
@@ -50,7 +51,9 @@ def evaluate(args):
         command = [sys.executable, '-m', 'aether_eval.worker', str(output)]
         if args.action == 'replay':
             command.append('--replay')
+        throttle_before = throttle_snapshot()
         code, stdout, stderr = run_process(command, scenario['timeout_seconds'])
+        cpu_throttling = throttle_delta(throttle_before, throttle_snapshot())
         atomic_text(output / 'worker.stdout.log', stdout)
         atomic_text(output / 'worker.stderr.log', stderr)
         worker_result = read_json(output / 'result.json')
@@ -62,6 +65,7 @@ def evaluate(args):
                 result['passed'] = False
         else:
             result['error'] = f'Worker exited with code {code}; see worker.stderr.log. Partial samples, if any, are retained.'
+        result['cpu_throttling'] = cpu_throttling
         result['worker_exit_code'] = code
         result['worker_command'] = command
         result['completed_at_utc'] = datetime.datetime.now(datetime.timezone.utc).isoformat()
