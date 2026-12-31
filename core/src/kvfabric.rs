@@ -10,12 +10,21 @@
 //! Toy byte counts. The ratio is the claim: the fabric carries a 32-byte
 //! grant record; the KV page and the weights stay resident. Soft SMMU is
 //! software. Not NVLink, not a CUDA graph, not MIG, not measured TTFT.
+//!
+//! Epoch-scoped locality leases (LeaseLab) live in [`crate::leaselab`]:
+//! host-model admission and a deterministic placement comparator. That
+//! module does not change this grant record, Soft SMMU, or kernel ABI.
 
 use crate::arena::{ArenaAllocator, ArenaRequest};
 use crate::caps::{CapError, CapKind, CapRights, CapTable, Capability, CPtr};
 use crate::iommu::{IommuMap, MapError, MapRequest, StreamId};
 use crate::space::MemorySpace;
 use crate::types::{BankId, ChipletId, PhysAddr, TenantId, TileId};
+
+pub use crate::leaselab::{
+    plan_locality, verify_lease_admission, ByteRange, LeaseAdmissionError, LeaseRequest, LeaseRights,
+    LeaseTuple, LeaseWorld, LocalityPlan, LocalityPlanInput, PlacementPath,
+};
 
 /// On-fabric authority record. Not the tensor.
 pub const GRANT_RECORD_BYTES: u64 = 32;
