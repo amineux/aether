@@ -11,9 +11,9 @@
 use aether_core::accel::{AccelError, AccelJobDesc, Completion, DmaView, SoftNpu};
 use aether_core::caps::Capability;
 use aether_core::fence::{Fence, FenceId, Timeline};
-use aether_core::iommu::{IommuMap, MapError, MapRequest, DEFAULT_STREAM};
+use aether_core::iommu::{IommuMap, MapError, MapRequest, StreamId, DEFAULT_STREAM};
 use aether_core::partition::PartitionError;
-use aether_core::types::PhysAddr;
+use aether_core::types::{PhysAddr, TenantId};
 use aether_core::window::{MappedWindow, TypedWindow};
 use aether_hal::{AccelDevice, AccelInfo, HalError, ACCEL_BACKEND_VIRTIO_SOFTNPU};
 
@@ -164,14 +164,21 @@ impl<M: DmaView> SoftNpuDevice<M> {
     /// Tenant-checked unmap (Memory+MAP). Another tenant's pin is refused
     /// (`HalError::Fault`) and left mapped. All pins remain held while the
     /// software queue has submitted or unconsumed work (`HalError::Busy`).
+    /// Dropping the last pin on a stream unbinds that CD so a later tenant
+    /// can bind the same SoftNPU stream.
     pub fn unmap_with_cap(&mut self, cap: &Capability, iova: PhysAddr) -> Result<(), HalError> {
         if !self.mmio.queue_idle() {
             return Err(HalError::Busy);
         }
-        self.iommu
-            .unmap(cap, iova)
-            .map(|_| ())
-            .map_err(map_hal_error)
+        let region = self.iommu.unmap(cap, iova).map_err(map_hal_error)?;
+        let still_pinned = self
+            .iommu
+            .iter()
+            .any(|pin| pin.stream_id == region.stream_id);
+        if !still_pinned {
+            let _ = self.iommu.unbind_cd(StreamId::from_raw(region.stream_id));
+        }
+        Ok(())
     }
 
     /// Pin a typed window (SID + Memory+MAP). Not a CXL.mem decoder.
@@ -185,9 +192,46 @@ impl<M: DmaView> SoftNpuDevice<M> {
 
     /// Resolve one complete operand on its bound stream (IOVAs are disjoint).
     /// A single guest-PA base is safe only if the entire span is contiguous.
-    fn dma_guest_pa(&self, addr: PhysAddr, len: u64) -> Option<PhysAddr> {
+    /// The job tenant must own the stream; a foreign tenant is refused.
+    fn dma_guest_pa(&self, addr: PhysAddr, len: u64, tenant: TenantId) -> Option<PhysAddr> {
         let sid = self.iommu.region_at_iova(addr)?.stream_id;
-        self.iommu.resolve_range(sid, addr, len, None).ok()
+        self.iommu.resolve_range(sid, addr, len, Some(tenant)).ok()
+    }
+
+    /// Pin owner for a submit operand: IOVA first, then the default-stream
+    /// guest PA, then any other bound stream that holds that guest PA.
+    fn pin_tenant_for_operand(&self, addr: PhysAddr) -> Option<TenantId> {
+        if let Some(region) = self.iommu.region_at_iova(addr) {
+            return Some(region.tenant);
+        }
+        if let Some(iova) = self.iommu.translate_stream(DEFAULT_STREAM, addr) {
+            return self.iommu.region_at_iova(iova).map(|region| region.tenant);
+        }
+        self.iommu.iter().find_map(|region| {
+            let start = region.guest_pa.0;
+            let end = start.saturating_add(region.len);
+            (addr.0 >= start && addr.0 < end).then_some(region.tenant)
+        })
+    }
+
+    /// Foreign-tenant operands are refused before the avail ring or doorbell.
+    fn refuse_foreign_operands(&self, job: &AccelJobDesc) -> Result<(), HalError> {
+        if self.iommu.is_empty() {
+            return Ok(());
+        }
+        let Ok(spans) = job.dma_spans() else {
+            return Ok(());
+        };
+        let tenant = TenantId(job.tenant);
+        for span in spans.into_iter().flatten() {
+            if self
+                .pin_tenant_for_operand(span.base)
+                .is_some_and(|owner| owner != tenant)
+            {
+                return Err(HalError::Fault);
+            }
+        }
+        Ok(())
     }
 
     fn job_to_iova(&self, job: &AccelJobDesc) -> AccelJobDesc {
@@ -216,13 +260,14 @@ impl<M: DmaView> SoftNpuDevice<M> {
         // An empty table never authorizes identity DMA. Nop has no spans,
         // so it remains legal without pins; every data operand must resolve.
         let spans = job.dma_spans().ok()?;
+        let tenant = TenantId(job.tenant);
         let mut pa = job;
         for (address, span) in [&mut pa.a, &mut pa.b, &mut pa.c, &mut pa.bias]
             .into_iter()
             .zip(spans)
         {
             if let Some(span) = span {
-                *address = self.dma_guest_pa(span.base, span.len)?;
+                *address = self.dma_guest_pa(span.base, span.len, tenant)?;
             }
         }
         Some(pa)
@@ -303,8 +348,12 @@ impl<M: DmaView> AccelDevice for SoftNpuDevice<M> {
     }
 
     fn submit(&mut self, job: &AccelJobDesc) -> Result<u32, HalError> {
+        self.refuse_foreign_operands(job)?;
         let wired = self.job_to_iova(job);
-        let token = self.mmio.driver_submit(&wired).map_err(|_| HalError::Busy)?;
+        let token = self
+            .mmio
+            .driver_submit(&wired)
+            .map_err(|_| HalError::Busy)?;
         // Refusal must not erase the fence of already completed work.
         self.fence_done = false;
         self.last_fence = if job.fence_id != 0 {
@@ -343,7 +392,6 @@ impl<M: DmaView> AccelDevice for SoftNpuDevice<M> {
         "softnpu+virtio-accel-mmio"
     }
 }
-
 
 /// Host red-team report for AccelDevice probe NotFound refuse.
 ///
@@ -404,7 +452,6 @@ mod tests {
         Capability::new(CapKind::Memory, CapRights::MEM_FULL, 1, TenantId(1)).with_generation(1)
     }
 
-
     #[test]
     fn accel_not_found_demo_all_ok() {
         let r = run_accel_not_found_demo();
@@ -413,7 +460,6 @@ mod tests {
         assert!(r.bad_qsize_refused, "bad qsize → HalError::NotFound");
         assert!(r.all_ok());
     }
-
 
     #[test]
     fn unmap_is_tenant_checked_and_hal_unmap_refused() {
@@ -431,7 +477,10 @@ mod tests {
         // Tenant-less HAL unmap no longer drops a pin (issue #161).
         assert_eq!(dev.unmap(iova).unwrap_err(), HalError::NoMemoryCap);
         // Tenant B cannot unmap tenant A's pin; A's translate still works.
-        assert_eq!(dev.unmap_with_cap(&cap_b, iova).unwrap_err(), HalError::Fault);
+        assert_eq!(
+            dev.unmap_with_cap(&cap_b, iova).unwrap_err(),
+            HalError::Fault
+        );
         assert!(dev.translate(PhysAddr(16)).is_some());
         // Owner unmap works.
         dev.unmap_with_cap(&mem_cap(), iova).unwrap();
@@ -654,5 +703,374 @@ mod tests {
             dev.translate_stream(sid.raw(), PhysAddr(0xB400)).unwrap().0,
             mapped.region.iova.0 + 0x400
         );
+    }
+
+    fn tenant_cap(object: u32, tenant: u32) -> Capability {
+        Capability::new(
+            CapKind::Memory,
+            CapRights::MEM_FULL,
+            object,
+            TenantId(tenant),
+        )
+        .with_generation(1)
+    }
+
+    fn fill_matmul(backing: &mut [u8], a_off: usize, b_off: usize) {
+        for (i, v) in [1i32, 2, 3, 4].iter().enumerate() {
+            backing[a_off + i * 4..a_off + i * 4 + 4].copy_from_slice(&v.to_le_bytes());
+        }
+        for (i, v) in [5i32, 6, 7, 8].iter().enumerate() {
+            backing[b_off + i * 4..b_off + i * 4 + 4].copy_from_slice(&v.to_le_bytes());
+        }
+    }
+
+    fn c_word(backing: &[u8], off: usize) -> i32 {
+        i32::from_le_bytes(backing[off..off + 4].try_into().unwrap())
+    }
+
+    #[test]
+    fn foreign_tenant_map_on_bound_default_stream_is_refused_without_a_new_pin() {
+        let mut backing = [0u8; 256];
+        let mem = SliceMem {
+            base: PhysAddr(0),
+            bytes: &mut backing,
+        };
+        let mut dev = SoftNpuDevice::new(mem);
+        let owner = tenant_cap(1, 1);
+        let foreign = tenant_cap(2, 2);
+        let iova = dev
+            .map_with_cap(&owner, MapRequest::pin(PhysAddr(0), 256))
+            .unwrap();
+        let len_before = dev.iommu.len();
+        assert_eq!(
+            dev.map_with_cap(&foreign, MapRequest::pin(PhysAddr(0), 256))
+                .unwrap_err(),
+            HalError::Fault
+        );
+        assert_eq!(dev.iommu.len(), len_before);
+        assert_eq!(dev.translate(PhysAddr(0)), Some(iova));
+        assert!(dev.iommu.is_bound(aether_core::iommu::StreamId::from_raw(
+            aether_core::iommu::DEFAULT_STREAM
+        )));
+    }
+
+    #[test]
+    fn foreign_tenant_submit_of_owner_pas_is_refused_without_doorbell_or_dma() {
+        let mut backing = [0u8; 256];
+        fill_matmul(&mut backing, 0, 16);
+        backing[32..48].fill(0);
+        let owner = tenant_cap(1, 1);
+        {
+            let mem = SliceMem {
+                base: PhysAddr(0),
+                bytes: &mut backing,
+            };
+            let mut dev = SoftNpuDevice::new(mem);
+            assert!(dev.probe().is_ok());
+            dev.map_with_cap(&owner, MapRequest::pin(PhysAddr(0), 256))
+                .unwrap();
+            let foreign_job =
+                AccelJobDesc::matmul_i32(2, 2, 2, PhysAddr(0), PhysAddr(16), PhysAddr(32), 2);
+            assert_eq!(dev.submit(&foreign_job).unwrap_err(), HalError::Fault);
+            assert!(!dev.doorbell_pending());
+            assert!(dev.service().is_none());
+            assert!(dev.poll().is_none());
+            let owner_job =
+                AccelJobDesc::matmul_i32(2, 2, 2, PhysAddr(0), PhysAddr(16), PhysAddr(32), 1);
+            dev.submit(&owner_job).unwrap();
+            assert_eq!(dev.service().unwrap().status, 0);
+            assert_eq!(dev.poll().unwrap().status, 0);
+        }
+        assert_eq!(c_word(&backing, 32), 19);
+    }
+
+    #[test]
+    fn foreign_tenant_submit_of_owner_iovas_is_refused_without_dma() {
+        let mut backing = [0u8; 256];
+        fill_matmul(&mut backing, 0, 16);
+        backing[32..48].fill(0);
+        let owner = tenant_cap(1, 1);
+        {
+            let mem = SliceMem {
+                base: PhysAddr(0),
+                bytes: &mut backing,
+            };
+            let mut dev = SoftNpuDevice::new(mem);
+            assert!(dev.probe().is_ok());
+            let iova = dev
+                .map_with_cap(&owner, MapRequest::pin(PhysAddr(0), 256))
+                .unwrap();
+            let stolen = AccelJobDesc::matmul_i32(
+                2,
+                2,
+                2,
+                iova,
+                PhysAddr(iova.0 + 16),
+                PhysAddr(iova.0 + 32),
+                2,
+            );
+            assert_eq!(dev.submit(&stolen).unwrap_err(), HalError::Fault);
+            assert!(!dev.doorbell_pending());
+            assert_eq!(dev.iommu.len(), 1);
+            assert_eq!(dev.translate(PhysAddr(0)), Some(iova));
+        }
+        assert_eq!(c_word(&backing, 32), 0);
+    }
+
+    #[test]
+    fn poked_foreign_tenant_on_queued_iova_job_refuses_dma() {
+        let mut backing = [0u8; 256];
+        fill_matmul(&mut backing, 0, 16);
+        backing[32..48].fill(0);
+        let owner = tenant_cap(1, 1);
+        {
+            let mem = SliceMem {
+                base: PhysAddr(0),
+                bytes: &mut backing,
+            };
+            let mut dev = SoftNpuDevice::new(mem);
+            assert!(dev.probe().is_ok());
+            dev.map_with_cap(&owner, MapRequest::pin(PhysAddr(0), 256))
+                .unwrap();
+            let owner_job =
+                AccelJobDesc::matmul_i32(2, 2, 2, PhysAddr(0), PhysAddr(16), PhysAddr(32), 1);
+            dev.submit(&owner_job).unwrap();
+            // Avail-ring tenant sits at wire offset 20. Submit already copied
+            // IOVAs; rewrite only the tenant so service must re-check ownership.
+            dev.mmio.write_u32(crate::mmio::AVAIL_BASE + 20, 2);
+            let seq_before = dev.npu.seq;
+            let refused = dev.service().unwrap();
+            assert_eq!(refused.status, -2);
+            assert_eq!(dev.npu.seq, seq_before);
+            assert_eq!(dev.poll().unwrap().status, -2);
+        }
+        assert_eq!(c_word(&backing, 32), 0);
+    }
+
+    #[test]
+    fn refused_foreign_map_and_submit_consume_neither_table_nor_queue_slots() {
+        use crate::virtio_accel::VIRTQ_SIZE;
+
+        let mut backing = [0u8; 256];
+        fill_matmul(&mut backing, 0, 16);
+        let owner = tenant_cap(1, 1);
+        let foreign = tenant_cap(2, 2);
+        let mem = SliceMem {
+            base: PhysAddr(0),
+            bytes: &mut backing,
+        };
+        let mut dev = SoftNpuDevice::new(mem);
+        assert!(dev.probe().is_ok());
+        dev.map_with_cap(&owner, MapRequest::pin(PhysAddr(0), 256))
+            .unwrap();
+        for _ in 0..4 {
+            assert_eq!(
+                dev.map_with_cap(&foreign, MapRequest::pin(PhysAddr(0), 256))
+                    .unwrap_err(),
+                HalError::Fault
+            );
+            let foreign_job =
+                AccelJobDesc::matmul_i32(2, 2, 2, PhysAddr(0), PhysAddr(16), PhysAddr(32), 2);
+            assert_eq!(dev.submit(&foreign_job).unwrap_err(), HalError::Fault);
+        }
+        assert_eq!(dev.iommu.len(), 1);
+        assert!(!dev.doorbell_pending());
+        let owner_job =
+            AccelJobDesc::matmul_i32(2, 2, 2, PhysAddr(0), PhysAddr(16), PhysAddr(32), 1);
+        for i in 0..VIRTQ_SIZE {
+            assert_eq!(dev.submit(&owner_job).unwrap(), i as u32);
+        }
+        assert_eq!(dev.submit(&owner_job).unwrap_err(), HalError::Busy);
+        let foreign_job =
+            AccelJobDesc::matmul_i32(2, 2, 2, PhysAddr(0), PhysAddr(16), PhysAddr(32), 2);
+        assert_eq!(dev.submit(&foreign_job).unwrap_err(), HalError::Fault);
+        assert_eq!(dev.iommu.len(), 1);
+    }
+
+    #[test]
+    fn owner_ring_saturation_does_not_drop_a_peer_window_pin() {
+        use crate::virtio_accel::VIRTQ_SIZE;
+        use aether_core::iommu::StreamId;
+        use aether_core::types::{ChipletId, TileId};
+        use aether_core::window::{TypedWindow, WindowKind};
+
+        let mut backing = [0u8; 256];
+        fill_matmul(&mut backing, 0, 16);
+        let owner = tenant_cap(1, 1);
+        let peer = tenant_cap(2, 2);
+        let mem = SliceMem {
+            base: PhysAddr(0),
+            bytes: &mut backing,
+        };
+        let mut dev = SoftNpuDevice::new(mem);
+        assert!(dev.probe().is_ok());
+        let owner_iova = dev
+            .map_with_cap(&owner, MapRequest::pin(PhysAddr(0), 256))
+            .unwrap();
+        let peer_sid = StreamId::accel(ChipletId(0), TileId(1), 0);
+        let peer_win = TypedWindow::new(
+            PhysAddr(0xC000),
+            0x1000,
+            WindowKind::Hbm,
+            peer_sid,
+            TenantId(2),
+        );
+        let peer_map = dev.map_window_with_cap(&peer, peer_win).unwrap();
+        let owner_job =
+            AccelJobDesc::matmul_i32(2, 2, 2, PhysAddr(0), PhysAddr(16), PhysAddr(32), 1);
+        for _ in 0..VIRTQ_SIZE {
+            dev.submit(&owner_job).unwrap();
+        }
+        assert_eq!(dev.submit(&owner_job).unwrap_err(), HalError::Busy);
+        assert_eq!(
+            dev.unmap_with_cap(&peer, owner_iova).unwrap_err(),
+            HalError::Busy
+        );
+        assert_eq!(
+            dev.translate_stream(peer_sid.raw(), PhysAddr(0xC000)),
+            Some(peer_map.region.iova)
+        );
+        for _ in 0..VIRTQ_SIZE {
+            assert_eq!(dev.service().unwrap().status, 0);
+        }
+        for _ in 0..VIRTQ_SIZE {
+            assert_eq!(dev.poll().unwrap().status, 0);
+        }
+        assert_eq!(
+            dev.translate_stream(peer_sid.raw(), PhysAddr(0xC000)),
+            Some(peer_map.region.iova)
+        );
+        assert_eq!(
+            dev.unmap_with_cap(&peer, owner_iova).unwrap_err(),
+            HalError::Fault
+        );
+        dev.unmap_with_cap(&owner, owner_iova).unwrap();
+        assert_eq!(
+            dev.translate_stream(peer_sid.raw(), PhysAddr(0xC000)),
+            Some(peer_map.region.iova)
+        );
+        dev.unmap_with_cap(&peer, peer_map.region.iova).unwrap();
+    }
+
+    #[test]
+    fn owner_teardown_releases_default_stream_so_peer_can_pin_and_run() {
+        use aether_core::iommu::{StreamId, DEFAULT_STREAM};
+
+        let mut backing = [0u8; 512];
+        fill_matmul(&mut backing, 0, 16);
+        fill_matmul(&mut backing, 256, 272);
+        backing[32..48].fill(0);
+        backing[288..304].fill(0);
+        let owner = tenant_cap(1, 1);
+        let peer = tenant_cap(2, 2);
+        {
+            let mem = SliceMem {
+                base: PhysAddr(0),
+                bytes: &mut backing,
+            };
+            let mut dev = SoftNpuDevice::new(mem);
+            assert!(dev.probe().is_ok());
+            let owner_iova = dev
+                .map_with_cap(&owner, MapRequest::pin(PhysAddr(0), 256))
+                .unwrap();
+            let owner_job =
+                AccelJobDesc::matmul_i32(2, 2, 2, PhysAddr(0), PhysAddr(16), PhysAddr(32), 1);
+            dev.submit(&owner_job).unwrap();
+            assert_eq!(dev.service().unwrap().status, 0);
+            assert_eq!(dev.poll().unwrap().status, 0);
+            dev.unmap_with_cap(&owner, owner_iova).unwrap();
+            assert!(!dev.iommu.is_bound(StreamId::from_raw(DEFAULT_STREAM)));
+            assert!(dev.iommu.is_empty());
+            let peer_iova = dev
+                .map_with_cap(&peer, MapRequest::pin(PhysAddr(256), 256))
+                .unwrap();
+            let peer_job =
+                AccelJobDesc::matmul_i32(2, 2, 2, PhysAddr(256), PhysAddr(272), PhysAddr(288), 2);
+            dev.submit(&peer_job).unwrap();
+            assert_eq!(dev.service().unwrap().status, 0);
+            assert_eq!(dev.poll().unwrap().status, 0);
+            assert_eq!(dev.translate(PhysAddr(256)), Some(peer_iova));
+            assert!(dev.translate(PhysAddr(0)).is_none());
+        }
+        assert_eq!(c_word(&backing, 32), 19);
+        assert_eq!(c_word(&backing, 288), 19);
+    }
+
+    #[test]
+    fn zero_length_and_overflow_maps_leave_the_table_empty() {
+        use aether_core::iommu::StreamId;
+        use aether_core::types::{ChipletId, TileId};
+        use aether_core::window::{TypedWindow, WindowKind};
+
+        let mut backing = [0u8; 16];
+        let owner = tenant_cap(1, 1);
+        let mem = SliceMem {
+            base: PhysAddr(0),
+            bytes: &mut backing,
+        };
+        let mut dev = SoftNpuDevice::new(mem);
+        assert_eq!(
+            dev.map_with_cap(&owner, MapRequest::pin(PhysAddr(0), 0))
+                .unwrap_err(),
+            HalError::BadArg
+        );
+        assert_eq!(
+            dev.map_with_cap(&owner, MapRequest::pin(PhysAddr(u64::MAX - 8), 16))
+                .unwrap_err(),
+            HalError::BadArg
+        );
+        let sid = StreamId::accel(ChipletId(0), TileId(0), 0);
+        let overflow = TypedWindow::new(
+            PhysAddr(u64::MAX - 8),
+            16,
+            WindowKind::Dram,
+            sid,
+            TenantId(1),
+        );
+        assert_eq!(
+            dev.map_window_with_cap(&owner, overflow).unwrap_err(),
+            HalError::BadArg
+        );
+        let zero = TypedWindow::new(PhysAddr(0), 0, WindowKind::Dram, sid, TenantId(1));
+        assert_eq!(
+            dev.map_window_with_cap(&owner, zero).unwrap_err(),
+            HalError::BadArg
+        );
+        assert!(dev.iommu.is_empty());
+        assert_eq!(dev.iommu.ste_count(), 0);
+        assert!(!dev.doorbell_pending());
+    }
+
+    #[test]
+    fn foreign_unmap_while_busy_or_idle_leaves_the_owner_pin() {
+        let mut backing = [0u8; 256];
+        fill_matmul(&mut backing, 0, 16);
+        let owner = tenant_cap(1, 1);
+        let foreign = tenant_cap(2, 2);
+        let mem = SliceMem {
+            base: PhysAddr(0),
+            bytes: &mut backing,
+        };
+        let mut dev = SoftNpuDevice::new(mem);
+        assert!(dev.probe().is_ok());
+        let iova = dev
+            .map_with_cap(&owner, MapRequest::pin(PhysAddr(0), 256))
+            .unwrap();
+        let job = AccelJobDesc::matmul_i32(2, 2, 2, PhysAddr(0), PhysAddr(16), PhysAddr(32), 1);
+        dev.submit(&job).unwrap();
+        assert_eq!(
+            dev.unmap_with_cap(&foreign, iova).unwrap_err(),
+            HalError::Busy
+        );
+        assert_eq!(dev.translate(PhysAddr(0)), Some(iova));
+        assert_eq!(dev.service().unwrap().status, 0);
+        assert_eq!(dev.poll().unwrap().status, 0);
+        assert_eq!(
+            dev.unmap_with_cap(&foreign, iova).unwrap_err(),
+            HalError::Fault
+        );
+        assert_eq!(dev.translate(PhysAddr(16)), Some(PhysAddr(iova.0 + 16)));
+        dev.unmap_with_cap(&owner, iova).unwrap();
+        assert!(dev.translate(PhysAddr(0)).is_none());
     }
 }

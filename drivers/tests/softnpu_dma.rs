@@ -221,7 +221,7 @@ fn split_iova_operands_require_contiguous_guest_pages_before_dma() {
                             PhysAddr(256),
                             PhysAddr(320),
                             PhysAddr(512),
-                            2,
+                            1,
                         );
                         dev.submit(&valid).unwrap();
                         assert_eq!(dev.service().unwrap().status, 0);
@@ -461,7 +461,10 @@ fn losing_the_last_pin_never_restores_identity_dma() {
             match revoke {
                 0 => dev.unmap_with_cap(&cap, iova).unwrap(),
                 1 => {
-                    assert_eq!(dev.unmap_with_cap(&cap, iova), Err(aether_hal::HalError::Busy));
+                    assert_eq!(
+                        dev.unmap_with_cap(&cap, iova),
+                        Err(aether_hal::HalError::Busy)
+                    );
                     assert!(dev.iommu.resolve(iova).is_some());
                     // Trusted low-level revocation fault injection: ordinary
                     // driver unmap now holds pins until queue retirement.
