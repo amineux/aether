@@ -83,6 +83,13 @@ An unavailable reading is not an unlimited
 budget. This snapshot cannot see hidden ancestors or show actual throttling,
 CPU entitlement, or how the quota was shared with other processes.
 
+The `cpu_throttling` result gives counter changes for the CLI's leaf cgroup
+over the worker call, including startup, compilation (when enabled), warmup,
+and both measured phases. Use an isolated cgroup for comparisons: these
+counters include other work accounted to the same cgroup and do not establish
+which invocation was throttled. Zero does not rule out ancestor throttling;
+unsupported or inconsistent captures are reported as unavailable.
+
 ## 3. Preserve the supported boot and admission contracts
 
 **Owner:** systems engineer. **Reviewer:** kernel maintainer.
