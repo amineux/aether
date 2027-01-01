@@ -68,13 +68,21 @@ impl<M: DmaView> SoftCommandProcessor<M> {
         demand: u32,
     ) -> Result<u32, HalError> {
         let tenant = TenantId(job.tenant);
+        // A later enqueue failure must not drop a tenant that already occupied
+        // the NoI, and must not leave a rewritten demand from this attempt.
+        let prior = self.chipsync.noi().occupant(tenant);
         self.chipsync
             .admit_noi_class(tenant, demand, job.flow)
             .map_err(map_noi_error)?;
         match self.submit_xqueue(queue, job) {
             Ok(seq) => Ok(seq),
             Err(e) => {
-                let _ = self.chipsync.release_noi(tenant);
+                match prior {
+                    Some(occ) => self.chipsync.noi_mut().restore_occupant(occ),
+                    None => {
+                        let _ = self.chipsync.release_noi(tenant);
+                    }
+                }
                 Err(e)
             }
         }
@@ -103,6 +111,7 @@ mod tests {
     use aether_core::iommu::StreamId;
     use aether_core::noi::{
         run_softnoi_demo, DEMO_HEAVY_DEMAND, DEMO_LIGHT_DEMAND, IS_BUDGET_MILLI, IS_SOLO_MILLI,
+        NOI_RING_CAPACITY,
     };
     use aether_core::types::{ChipletId, TileId};
     use aether_hal::AccelDevice;
@@ -317,5 +326,237 @@ mod tests {
         assert_eq!(d.advertised_is_milli(TenantId(1)), None);
         assert_eq!(d.xqueue(0).unwrap().pending(), XQUEUE_DEPTH as u8);
         assert_eq!(d.noi().refused(), 0);
+    }
+
+    fn fresh_cp(backing: &mut [u8]) -> SoftCommandProcessor<SliceMem<'_>> {
+        let mem = SliceMem {
+            base: PhysAddr(0),
+            bytes: backing,
+        };
+        SoftCommandProcessor::new(mem)
+    }
+
+    #[test]
+    fn zero_demand_is_bad_arg_and_charges_nothing() {
+        let mut backing = [0u8; 16];
+        let mut d = fresh_cp(&mut backing);
+        two_queues(&mut d);
+        d.enable_noi(true);
+        assert_eq!(d.admit_noi(TenantId(1), 0).unwrap_err(), HalError::BadArg);
+        assert_eq!(
+            d.admit_noi_class(TenantId(1), 0, FlowClass::Curl)
+                .unwrap_err(),
+            HalError::BadArg
+        );
+        let job = two_tenant_nop(1, 0, 2);
+        assert_eq!(
+            d.submit_xqueue_noi(0, &job, 0).unwrap_err(),
+            HalError::BadArg
+        );
+        assert_eq!(d.noi().occupancy(), 0);
+        assert_eq!(d.noi().admitted(), 0);
+        assert_eq!(d.noi().refused(), 0);
+        assert_eq!(d.advertised_is_milli(TenantId(1)), None);
+        assert!(d.xqueue(0).unwrap().is_empty());
+    }
+
+    #[test]
+    fn exact_is_budget_admits_and_one_milli_over_refuses() {
+        let mut backing = [0u8; 16];
+        let mut d = fresh_cp(&mut backing);
+        d.enable_noi(true);
+        d.admit_noi(TenantId(1), 800).unwrap();
+        // 800+700 = 1500 → IS = 1.5, equal to the budget, so admit.
+        d.admit_noi(TenantId(2), 700).unwrap();
+        assert_eq!(d.noi().worst_is_milli(), IS_BUDGET_MILLI);
+        assert_eq!(d.noi().occupancy(), 2);
+        d.release_noi(TenantId(2)).unwrap();
+        // 800+701 = 1501 → IS above 1.5; tenant 1 stays, tenant 2 is not advertised.
+        assert_eq!(d.admit_noi(TenantId(2), 701).unwrap_err(), HalError::Busy);
+        assert_eq!(d.noi().occupancy(), 1);
+        assert_eq!(d.noi().occupant(TenantId(1)).unwrap().demand, 800);
+        assert_eq!(d.advertised_is_milli(TenantId(1)), Some(IS_SOLO_MILLI));
+        assert_eq!(d.advertised_is_milli(TenantId(2)), None);
+        assert_eq!(d.noi().refused(), 1);
+    }
+
+    #[test]
+    fn release_returns_capacity_so_peer_heavy_admits() {
+        let mut backing = [0u8; 16];
+        let mut d = fresh_cp(&mut backing);
+        d.enable_noi(true);
+        d.admit_noi(TenantId(1), DEMO_HEAVY_DEMAND).unwrap();
+        assert_eq!(
+            d.admit_noi(TenantId(2), DEMO_HEAVY_DEMAND).unwrap_err(),
+            HalError::Busy
+        );
+        d.release_noi(TenantId(1)).unwrap();
+        assert_eq!(d.noi().occupancy(), 0);
+        d.admit_noi(TenantId(2), DEMO_HEAVY_DEMAND).unwrap();
+        assert_eq!(d.noi().occupancy(), 1);
+        assert_eq!(d.advertised_is_milli(TenantId(2)), Some(IS_SOLO_MILLI));
+        assert_eq!(d.advertised_is_milli(TenantId(1)), None);
+        assert_eq!(d.release_noi(TenantId(1)).unwrap_err(), HalError::Fault);
+        assert_eq!(d.noi().occupancy(), 1);
+    }
+
+    #[test]
+    fn third_tenant_exhausted_leaves_occupants_untouched() {
+        let mut backing = [0u8; 16];
+        let mut d = fresh_cp(&mut backing);
+        d.enable_noi(true);
+        d.admit_noi(TenantId(1), DEMO_LIGHT_DEMAND).unwrap();
+        d.admit_noi(TenantId(2), DEMO_LIGHT_DEMAND).unwrap();
+        assert_eq!(
+            d.admit_noi(TenantId(3), DEMO_LIGHT_DEMAND).unwrap_err(),
+            HalError::Busy
+        );
+        assert_eq!(d.noi().occupancy(), 2);
+        assert_eq!(d.noi().demand_sum(), DEMO_LIGHT_DEMAND * 2);
+        assert_eq!(d.advertised_is_milli(TenantId(1)), Some(IS_SOLO_MILLI));
+        assert_eq!(d.advertised_is_milli(TenantId(2)), Some(IS_SOLO_MILLI));
+        assert_eq!(d.advertised_is_milli(TenantId(3)), None);
+        assert_eq!(d.noi().refused(), 1);
+    }
+
+    #[test]
+    fn one_tenant_release_does_not_drop_or_reveal_peer_budget() {
+        let mut backing = [0u8; 16];
+        let mut d = fresh_cp(&mut backing);
+        d.enable_noi(true);
+        d.admit_noi(TenantId(1), DEMO_LIGHT_DEMAND).unwrap();
+        d.admit_noi(TenantId(2), DEMO_LIGHT_DEMAND).unwrap();
+        d.release_noi(TenantId(1)).unwrap();
+        assert_eq!(d.noi().occupancy(), 1);
+        assert_eq!(
+            d.noi().occupant(TenantId(2)).unwrap().demand,
+            DEMO_LIGHT_DEMAND
+        );
+        assert_eq!(d.advertised_is_milli(TenantId(1)), None);
+        assert_eq!(d.advertised_is_milli(TenantId(2)), Some(IS_SOLO_MILLI));
+        // Tenant 1 cannot consume tenant 2's remaining slot by releasing twice.
+        assert_eq!(d.release_noi(TenantId(1)).unwrap_err(), HalError::Fault);
+        assert_eq!(
+            d.noi().occupant(TenantId(2)).unwrap().demand,
+            DEMO_LIGHT_DEMAND
+        );
+        d.admit_noi(TenantId(1), DEMO_LIGHT_DEMAND).unwrap();
+        assert_eq!(d.noi().occupancy(), 2);
+    }
+
+    #[test]
+    fn saturating_demand_refuses_without_wrapping_under_budget() {
+        let mut backing = [0u8; 16];
+        let mut d = fresh_cp(&mut backing);
+        d.enable_noi(true);
+        assert_eq!(
+            d.admit_noi(TenantId(1), u32::MAX).unwrap_err(),
+            HalError::Busy
+        );
+        assert_eq!(d.noi().occupancy(), 0);
+        d.admit_noi(TenantId(1), DEMO_LIGHT_DEMAND).unwrap();
+        assert_eq!(
+            d.admit_noi(TenantId(2), u32::MAX).unwrap_err(),
+            HalError::Busy
+        );
+        assert_eq!(d.noi().occupancy(), 1);
+        assert_eq!(
+            d.noi().occupant(TenantId(1)).unwrap().demand,
+            DEMO_LIGHT_DEMAND
+        );
+        assert_eq!(d.advertised_is_milli(TenantId(1)), Some(IS_SOLO_MILLI));
+        assert_eq!(d.advertised_is_milli(TenantId(2)), None);
+        assert_eq!(d.noi().demand_sum(), DEMO_LIGHT_DEMAND);
+    }
+
+    #[test]
+    fn curl_ring_exact_capacity_admits_and_one_over_refuses() {
+        let mut backing = [0u8; 16];
+        let mut d = fresh_cp(&mut backing);
+        d.enable_noi(true);
+        d.admit_noi_class(TenantId(1), NOI_RING_CAPACITY, FlowClass::Curl)
+            .unwrap();
+        assert_eq!(d.noi().ring_demand(), NOI_RING_CAPACITY);
+        assert_eq!(
+            d.admit_noi_class(TenantId(2), 1, FlowClass::Curl)
+                .unwrap_err(),
+            HalError::Busy
+        );
+        assert_eq!(d.noi().occupancy(), 1);
+        assert_eq!(d.noi().ring_demand(), NOI_RING_CAPACITY);
+        // Same demand as Gradient still admits: the ring, not IS, is the ceiling.
+        d.admit_noi_class(TenantId(2), 1, FlowClass::Gradient)
+            .unwrap();
+        assert_eq!(d.noi().occupancy(), 2);
+        assert_eq!(d.noi().ring_demand(), NOI_RING_CAPACITY);
+        d.release_noi(TenantId(1)).unwrap();
+        d.release_noi(TenantId(2)).unwrap();
+        assert_eq!(
+            d.admit_noi_class(TenantId(1), NOI_RING_CAPACITY + 1, FlowClass::Curl)
+                .unwrap_err(),
+            HalError::Busy
+        );
+        assert_eq!(d.noi().occupancy(), 0);
+        assert_eq!(d.noi().ring_demand(), 0);
+    }
+
+    #[test]
+    fn failed_resubmit_keeps_prior_tenant_occupancy() {
+        let mut backing = [0u8; 16];
+        let mut d = fresh_cp(&mut backing);
+        two_queues(&mut d);
+        d.enable_noi(true);
+        let job = two_tenant_nop(1, 0, 2);
+        d.submit_xqueue_noi(0, &job, DEMO_LIGHT_DEMAND).unwrap();
+        assert_eq!(d.noi().occupancy(), 1);
+        assert_eq!(
+            d.noi().occupant(TenantId(1)).unwrap().demand,
+            DEMO_LIGHT_DEMAND
+        );
+        for _ in 0..XQUEUE_DEPTH - 1 {
+            d.submit_xqueue(0, &job).unwrap();
+        }
+        assert!(d.xqueue(0).unwrap().is_full());
+        assert_eq!(
+            d.submit_xqueue_noi(0, &job, DEMO_HEAVY_DEMAND).unwrap_err(),
+            HalError::Busy
+        );
+        // The failed enqueue must not drop or rewrite the earlier admit.
+        assert_eq!(d.noi().occupancy(), 1);
+        assert_eq!(
+            d.noi().occupant(TenantId(1)).unwrap().demand,
+            DEMO_LIGHT_DEMAND
+        );
+        assert_eq!(d.advertised_is_milli(TenantId(1)), Some(IS_SOLO_MILLI));
+        assert_eq!(d.xqueue(0).unwrap().pending(), XQUEUE_DEPTH as u8);
+    }
+
+    #[test]
+    fn refused_peer_admit_does_not_consume_owner_budget() {
+        let mut backing = [0u8; 16];
+        let mut d = fresh_cp(&mut backing);
+        d.enable_noi(true);
+        d.admit_noi(TenantId(1), DEMO_HEAVY_DEMAND).unwrap();
+        let owner_is = d.advertised_is_milli(TenantId(1));
+        assert_eq!(
+            d.admit_noi(TenantId(2), DEMO_HEAVY_DEMAND).unwrap_err(),
+            HalError::Busy
+        );
+        assert_eq!(d.noi().occupancy(), 1);
+        assert_eq!(
+            d.noi().occupant(TenantId(1)).unwrap().demand,
+            DEMO_HEAVY_DEMAND
+        );
+        assert_eq!(d.advertised_is_milli(TenantId(1)), owner_is);
+        assert_eq!(d.advertised_is_milli(TenantId(2)), None);
+        assert!(d.noi().occupant(TenantId(2)).is_none());
+        // Owner still holds the slot; a later light peer fits after the owner stays.
+        assert_eq!(d.noi().refused(), 1);
+        d.admit_noi(TenantId(2), DEMO_LIGHT_DEMAND).unwrap();
+        assert_eq!(d.noi().occupancy(), 2);
+        assert_eq!(
+            d.noi().occupant(TenantId(1)).unwrap().demand,
+            DEMO_HEAVY_DEMAND
+        );
     }
 }

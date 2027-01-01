@@ -336,6 +336,22 @@ impl SoftNoI {
         Err(NoiError::Unbound)
     }
 
+    /// Rewrite an occupying tenant back to a prior snapshot.
+    ///
+    /// Admit / refuse counters stay put. No-op if `occ.tenant` is not
+    /// currently occupying. Used to roll back a submit that updated demand
+    /// and then failed to enqueue.
+    pub fn restore_occupant(&mut self, occ: NoiOccupant) {
+        for slot in &mut self.slots {
+            if let Some(cur) = slot.as_mut() {
+                if cur.tenant == occ.tenant {
+                    *cur = occ;
+                    return;
+                }
+            }
+        }
+    }
+
     pub fn clear(&mut self) {
         self.slots = [None; MAX_NOI_TENANTS];
     }
@@ -630,7 +646,6 @@ pub fn run_softnoi_demo() -> SoftNoiReport {
         curl_refused: tagged.refused_class(FlowClass::Curl),
     }
 }
-
 
 /// Host red-team report for SoftNoI tenant-slot exhaust refuse.
 ///
