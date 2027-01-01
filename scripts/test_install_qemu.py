@@ -1,6 +1,7 @@
 """QEMU setup must fail closed and switch mirrors only before dpkg runs."""
 import contextlib
 import io
+import os
 import pathlib
 import tempfile
 import unittest
@@ -68,7 +69,11 @@ class InstallQemuTests(unittest.TestCase):
             self.assertIn("[signed-by=/usr/share/keyrings/ubuntu-archive-keyring.gpg] https://", line)
         self.assertIn("archive.ubuntu.com/ubuntu noble-updates main universe", source)
         self.assertIn("security.ubuntu.com/ubuntu noble-security main universe", source)
-        self.assertEqual(self.root.stat().st_mode & 0o777, 0o755)
+        # Windows does not implement POSIX directory mode bits. Keep the real
+        # permission assertion on the Ubuntu/POSIX hosts this installer targets,
+        # while still testing every acquisition/failover rule on Windows.
+        if os.name == 'posix':
+            self.assertEqual(self.root.stat().st_mode & 0o777, 0o755)
         self.assertTrue((self.root / "lists/partial").is_dir())
 
     def test_update_failure_does_not_download_from_incomplete_runner_indexes(self):
