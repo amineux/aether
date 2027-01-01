@@ -90,6 +90,19 @@ counters include other work accounted to the same cgroup and do not establish
 which invocation was throttled. Zero does not rule out ancestor throttling;
 unsupported or inconsistent captures are reported as unavailable.
 
+Compare two completed captures from the same clean checkout without rerunning
+either bundle:
+
+```bash
+PYTHONPATH=tools/runtime-eval/src python -m aether_eval.compare_runs BASELINE CANDIDATE
+```
+
+Use that same source path when recording captures so the revision is recorded.
+The comparison requires matching captured inputs, binaries, scenario, CPU
+affinity and runtime versions. Keep failed gates visible when interpreting any
+on-time count changes. Matching the recorded fields does not establish that
+load, quota, or other host conditions were equivalent.
+
 ## 3. Preserve the supported boot and admission contracts
 
 **Owner:** systems engineer. **Reviewer:** kernel maintainer.
