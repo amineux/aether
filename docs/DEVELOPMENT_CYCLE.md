@@ -90,6 +90,13 @@ counters include other work accounted to the same cgroup and do not establish
 which invocation was throttled. Zero does not rule out ancestor throttling;
 unsupported or inconsistent captures are reported as unavailable.
 
+`worker_elapsed_ns` records monotonic wall time for the full worker call,
+including startup, compilation when enabled, warmup, and both measured phases.
+It excludes the CLI's replay copy, counter reads, and report writing. A timeout
+can include time spent terminating the worker. A run that never reaches the
+worker has no measurement. This field does not separate solo and shared phase
+time and cannot substitute for a provider's measured billing interval.
+
 Compare two completed captures from the same clean checkout without rerunning
 either bundle:
 
