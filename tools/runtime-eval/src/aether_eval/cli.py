@@ -5,6 +5,7 @@ import json
 import pathlib
 import shutil
 import sys
+import time
 
 from .common import atomic_text, digest, environment, run_process, write_json
 from .cpu_quota import throttle_delta, throttle_snapshot
@@ -41,6 +42,7 @@ def evaluate(args):
               'environment': environment(), 'limitations': LIMITS}
     write_json(output / 'result.json', result)
     render(result, output)
+    worker_elapsed_ns = None
     try:
         if args.action == 'replay':
             scenario = copy_replay(args.bundle.resolve(), output)
@@ -52,7 +54,9 @@ def evaluate(args):
         if args.action == 'replay':
             command.append('--replay')
         throttle_before = throttle_snapshot()
+        worker_started_ns = time.monotonic_ns()
         code, stdout, stderr = run_process(command, scenario['timeout_seconds'])
+        worker_elapsed_ns = time.monotonic_ns() - worker_started_ns
         cpu_throttling = throttle_delta(throttle_before, throttle_snapshot())
         atomic_text(output / 'worker.stdout.log', stdout)
         atomic_text(output / 'worker.stderr.log', stderr)
@@ -66,6 +70,7 @@ def evaluate(args):
         else:
             result['error'] = f'Worker exited with code {code}; see worker.stderr.log. Partial samples, if any, are retained.'
         result['cpu_throttling'] = cpu_throttling
+        result['worker_elapsed_ns'] = worker_elapsed_ns
         result['worker_exit_code'] = code
         result['worker_command'] = command
         result['completed_at_utc'] = datetime.datetime.now(datetime.timezone.utc).isoformat()
@@ -75,6 +80,8 @@ def evaluate(args):
         return 0 if result.get('passed') and result.get('complete') else 1
     except Exception as exc:
         result.update(error=str(exc), passed=False, complete=False)
+        if worker_elapsed_ns is not None:
+            result['worker_elapsed_ns'] = worker_elapsed_ns
         write_json(output / 'result.json', result)
         render(result, output)
         print(f'Evaluation failed: {exc}. Report: {output / "report.html"}', file=sys.stderr)
