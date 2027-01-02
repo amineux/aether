@@ -692,4 +692,294 @@ mod tests {
         }
         assert_eq!(run_fence_not_ready_demo(), run_fence_not_ready_demo());
     }
+
+    fn profile_for(id: u32, credits: u32) -> PartitionProfile {
+        PartitionProfile::new(
+            PartitionId(id),
+            SpatialSlice::single_chiplet(ChipletId(0), 2, 0b1),
+            QosBudget {
+                bw_mbps: 100,
+                credits,
+            },
+            BlastRadius {
+                max_nodes: 2,
+                max_hops: 1,
+            },
+        )
+    }
+
+    fn snap(t: &Timeline) -> (TimelineId, PartitionId, u64, u64, u32) {
+        (
+            t.id(),
+            t.partition(),
+            t.next_seq(),
+            t.retired(),
+            t.in_flight(),
+        )
+    }
+
+    #[test]
+    fn overlap_two_timelines_keep_independent_seq_and_credits() {
+        let pa = profile_for(1, 2);
+        let pb = profile_for(2, 3);
+        let mut ta = Timeline::new(PartitionId(1));
+        let mut tb = Timeline::new(PartitionId(2));
+
+        let a0 = ta.submit(&pa, None).unwrap();
+        let a1 = ta.submit(&pa, Some(a0.id)).unwrap();
+        let b0 = tb.submit(&pb, None).unwrap();
+
+        assert_eq!(a0.seq(), 1);
+        assert_eq!(a1.seq(), 2);
+        assert_eq!(b0.seq(), 1);
+        assert_eq!(a0.partition, PartitionId(1));
+        assert_eq!(b0.partition, PartitionId(2));
+        assert_eq!(ta.in_flight(), 2);
+        assert_eq!(tb.in_flight(), 1);
+        assert_eq!(ta.next_seq(), 3);
+        assert_eq!(tb.next_seq(), 2);
+        assert_eq!(ta.retired(), 0);
+        assert_eq!(tb.retired(), 0);
+    }
+
+    #[test]
+    fn overlap_credit_exhaustion_on_a_leaves_b_budget() {
+        let pa = profile_for(1, 1);
+        let pb = profile_for(2, 2);
+        let mut ta = Timeline::new(PartitionId(1));
+        let mut tb = Timeline::new(PartitionId(2));
+
+        let a0 = ta.submit(&pa, None).unwrap();
+        assert_eq!(ta.submit(&pa, None), Err(PartitionError::CreditExhausted));
+        assert_eq!(ta.in_flight(), 1);
+        assert_eq!(ta.next_seq(), 2);
+
+        let b0 = tb.submit(&pb, None).unwrap();
+        let b1 = tb.submit(&pb, None).unwrap();
+        assert_eq!(b0.seq(), 1);
+        assert_eq!(b1.seq(), 2);
+        assert_eq!(tb.in_flight(), 2);
+        assert_eq!(tb.submit(&pb, None), Err(PartitionError::CreditExhausted));
+
+        // A's exhausted meter did not consume or restore B's remaining credit.
+        assert_eq!(ta.in_flight(), 1);
+        assert_eq!(ta.wait(a0.id), Err(PartitionError::FenceNotReady));
+        ta.complete(a0.id).unwrap();
+        assert!(ta.submit(&pa, None).is_ok());
+        assert_eq!(tb.in_flight(), 2);
+        assert_eq!(tb.next_seq(), 3);
+        assert_eq!(tb.retired(), 0);
+    }
+
+    #[test]
+    fn overlap_complete_and_timeout_on_a_do_not_advance_b() {
+        let pa = profile_for(1, 2);
+        let pb = profile_for(2, 2);
+        let mut ta = Timeline::new(PartitionId(1));
+        let mut tb = Timeline::new(PartitionId(2));
+
+        let a0 = ta.submit(&pa, None).unwrap();
+        let a1 = ta.submit(&pa, None).unwrap();
+        let b0 = tb.submit(&pb, None).unwrap();
+        let before_b = snap(&tb);
+
+        ta.complete(a0.id).unwrap();
+        ta.timeout(a1.id).unwrap();
+        assert_eq!(ta.retired(), 2);
+        assert_eq!(ta.in_flight(), 0);
+        assert!(ta.wait(a0.id).unwrap().completed);
+        assert!(ta.wait(a1.id).unwrap().timed_out);
+
+        assert_eq!(snap(&tb), before_b);
+        assert_eq!(tb.wait(b0.id), Err(PartitionError::FenceNotReady));
+        tb.complete(b0.id).unwrap();
+        assert!(tb.wait(b0.id).unwrap().completed);
+        assert_eq!(tb.retired(), 1);
+        assert_eq!(ta.retired(), 2);
+    }
+
+    #[test]
+    fn overlap_wait_on_b_cannot_observe_a_seqs() {
+        let pa = profile_for(1, 2);
+        let pb = profile_for(2, 2);
+        let mut ta = Timeline::new(PartitionId(1));
+        let mut tb = Timeline::new(PartitionId(2));
+
+        let a0 = ta.submit(&pa, None).unwrap();
+        ta.complete(a0.id).unwrap();
+        assert!(ta.wait(a0.id).unwrap().completed);
+
+        // B has issued nothing: A's retired seq 1 is not visible on B.
+        assert_eq!(tb.wait(a0.id), Err(PartitionError::FenceNotReady));
+        assert_eq!(tb.retired(), 0);
+        assert_eq!(tb.next_seq(), 1);
+
+        let b0 = tb.submit(&pb, None).unwrap();
+        assert_eq!(b0.seq(), a0.seq());
+        // Same numeric seq, independent records: B still cannot wait until B retires.
+        assert_eq!(tb.wait(b0.id), Err(PartitionError::FenceNotReady));
+        tb.complete(b0.id).unwrap();
+        let seen_b = tb.wait(b0.id).unwrap();
+        assert!(seen_b.completed);
+        assert_eq!(seen_b.partition, PartitionId(2));
+        assert_eq!(seen_b.timeline, TimelineId(2));
+        let seen_a = ta.wait(a0.id).unwrap();
+        assert_eq!(seen_a.partition, PartitionId(1));
+        assert_eq!(seen_a.timeline, TimelineId(1));
+    }
+
+    #[test]
+    fn overlap_foreign_profile_submit_leaves_both_timelines() {
+        let pa = profile_for(1, 2);
+        let pb = profile_for(2, 2);
+        let mut ta = Timeline::new(PartitionId(1));
+        let mut tb = Timeline::new(PartitionId(2));
+
+        let a0 = ta.submit(&pa, None).unwrap();
+        let b0 = tb.submit(&pb, None).unwrap();
+        let before_a = snap(&ta);
+        let before_b = snap(&tb);
+
+        assert_eq!(ta.submit(&pb, None), Err(PartitionError::Unbound));
+        assert_eq!(tb.submit(&pa, None), Err(PartitionError::Unbound));
+        assert_eq!(ta.submit(&pb, Some(a0.id)), Err(PartitionError::Unbound));
+        assert_eq!(tb.submit(&pa, Some(b0.id)), Err(PartitionError::Unbound));
+
+        assert_eq!(snap(&ta), before_a);
+        assert_eq!(snap(&tb), before_b);
+        assert_eq!(ta.wait(a0.id), Err(PartitionError::FenceNotReady));
+        assert_eq!(tb.wait(b0.id), Err(PartitionError::FenceNotReady));
+
+        // Owner submits still allocate the next seq; refusal left no hole.
+        let a1 = ta.submit(&pa, Some(a0.id)).unwrap();
+        let b1 = tb.submit(&pb, Some(b0.id)).unwrap();
+        assert_eq!(a1.seq(), 2);
+        assert_eq!(b1.seq(), 2);
+    }
+
+    #[test]
+    fn overlap_max_in_flight_on_a_does_not_delay_b() {
+        let pa = profile_for(1, MAX_IN_FLIGHT * 2);
+        let pb = profile_for(2, 2);
+        let mut ta = Timeline::new(PartitionId(1));
+        let mut tb = Timeline::new(PartitionId(2));
+
+        for _ in 0..MAX_IN_FLIGHT {
+            ta.submit(&pa, None).unwrap();
+        }
+        assert_eq!(ta.in_flight(), MAX_IN_FLIGHT);
+        assert_eq!(ta.submit(&pa, None), Err(PartitionError::CreditExhausted));
+
+        let b0 = tb.submit(&pb, None).unwrap();
+        let b1 = tb.submit(&pb, None).unwrap();
+        assert_eq!(b0.seq(), 1);
+        assert_eq!(b1.seq(), 2);
+        assert_eq!(tb.in_flight(), 2);
+        tb.complete(b0.id).unwrap();
+        tb.complete(b1.id).unwrap();
+        assert_eq!(tb.retired(), 2);
+        assert_eq!(tb.in_flight(), 0);
+
+        // A's software cap is unchanged by B draining its own timeline.
+        assert_eq!(ta.in_flight(), MAX_IN_FLIGHT);
+        assert_eq!(ta.next_seq(), MAX_IN_FLIGHT as u64 + 1);
+        assert_eq!(ta.retired(), 0);
+        assert_eq!(ta.complete(FenceId(1)).unwrap().seq(), 1);
+        assert!(ta.submit(&pa, None).is_ok());
+    }
+
+    #[test]
+    fn overlap_refused_complete_on_a_leaves_b_ready_to_retire() {
+        let pa = profile_for(1, 3);
+        let pb = profile_for(2, 2);
+        let mut ta = Timeline::new(PartitionId(1));
+        let mut tb = Timeline::new(PartitionId(2));
+
+        let a0 = ta.submit(&pa, None).unwrap();
+        let a1 = ta.submit(&pa, Some(a0.id)).unwrap();
+        let b0 = tb.submit(&pb, None).unwrap();
+        let before_a = snap(&ta);
+        let before_b = snap(&tb);
+
+        // Out-of-order and predecessor-not-ready refuses stay on A.
+        assert_eq!(ta.complete(a1.id), Err(PartitionError::FenceNotReady));
+        assert_eq!(ta.timeout(a1.id), Err(PartitionError::FenceNotReady));
+        assert_eq!(snap(&ta), before_a);
+        assert_eq!(snap(&tb), before_b);
+
+        tb.complete(b0.id).unwrap();
+        assert!(tb.wait(b0.id).unwrap().completed);
+        assert_eq!(tb.in_flight(), 0);
+        assert_eq!(snap(&ta), before_a);
+
+        ta.complete(a0.id).unwrap();
+        ta.complete(a1.id).unwrap();
+        assert_eq!(ta.retired(), 2);
+        assert_eq!(tb.retired(), 1);
+    }
+
+    #[test]
+    fn overlap_timeout_history_on_a_does_not_poison_b_wait() {
+        let pa = profile_for(1, 1);
+        let pb = profile_for(2, 1);
+        let mut ta = Timeline::new(PartitionId(1));
+        let mut tb = Timeline::new(PartitionId(2));
+
+        let b_ok = tb.submit(&pb, None).unwrap();
+        tb.complete(b_ok.id).unwrap();
+        assert!(tb.wait(b_ok.id).unwrap().completed);
+
+        let first = ta.submit(&pa, None).unwrap();
+        ta.timeout(first.id).unwrap();
+        for _ in 0..32 {
+            let f = ta.submit(&pa, None).unwrap();
+            ta.complete(f.id).unwrap();
+        }
+        // A's timeout bit has been evicted; A refuses to infer success.
+        assert_eq!(ta.wait(first.id), Err(PartitionError::FenceNotReady));
+        assert_eq!(ta.retired(), 33);
+
+        // B's earlier successful seq is still observable on B.
+        let seen = tb.wait(b_ok.id).unwrap();
+        assert!(seen.completed);
+        assert!(!seen.timed_out);
+        assert_eq!(tb.retired(), 1);
+        assert_eq!(tb.next_seq(), 2);
+        let b_next = tb.submit(&pb, None).unwrap();
+        assert_eq!(b_next.seq(), 2);
+        tb.complete(b_next.id).unwrap();
+        assert!(tb.wait(b_next.id).unwrap().completed);
+    }
+
+    #[test]
+    fn overlap_exact_credit_boundary_is_per_timeline() {
+        let pa = profile_for(1, 2);
+        let pb = profile_for(2, 4);
+        let mut ta = Timeline::new(PartitionId(1));
+        let mut tb = Timeline::new(PartitionId(2));
+
+        ta.submit(&pa, None).unwrap();
+        assert_eq!(ta.in_flight(), 1);
+        // A still has one credit; B has a larger unused budget.
+        let a_last = ta.submit(&pa, None).unwrap();
+        assert_eq!(a_last.seq(), 2);
+        assert_eq!(ta.submit(&pa, None), Err(PartitionError::CreditExhausted));
+        assert_eq!(ta.in_flight(), pa.qos.credits);
+
+        for i in 1..=pb.qos.credits {
+            let f = tb.submit(&pb, None).unwrap();
+            assert_eq!(f.seq(), i as u64);
+        }
+        assert_eq!(tb.in_flight(), pb.qos.credits);
+        assert_eq!(tb.submit(&pb, None), Err(PartitionError::CreditExhausted));
+        assert_eq!(ta.in_flight(), 2);
+        assert_eq!(ta.next_seq(), 3);
+
+        tb.timeout(FenceId(1)).unwrap();
+        assert!(tb.submit(&pb, None).is_ok());
+        assert_eq!(tb.in_flight(), 4);
+        // Freeing B's credit does not reopen A's exhausted meter.
+        assert_eq!(ta.submit(&pa, None), Err(PartitionError::CreditExhausted));
+        assert_eq!(ta.in_flight(), 2);
+    }
 }
