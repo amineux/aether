@@ -108,6 +108,37 @@ The JSON and HTML show the weakest round and gate outcome. A failed gate leaves
 the full latency samples intact and exits 1. Replay measures new intervals and
 applies the saved threshold to those intervals.
 
+Each shared call also records `overlap_ratio` in `[0.0, 1.0]`: the fraction of
+**that call's** timed host duration that intersected its peer. The two calls in
+a pair can have different ratios when their durations differ. Ratios are derived
+from the same monotonic start/end timestamps already stored for latency; they
+add no extra timed work. Zero-duration windows contribute `0.0`. Touching
+intervals remain non-overlapping, matching `by_round_ns`.
+
+`result.json` keeps the previous `host_overlap` keys (`pairs`,
+`overlapping_pairs`, `by_round_ns`, and `gate`) unchanged. New optional fields:
+
+| Field | Meaning |
+| --- | --- |
+| `host_overlap.by_round_ratio[workload][round][sample]` | Per-call `overlap_ratio` for that shared invocation |
+| `host_overlap.tail_attribution.buckets` | Fixed labels `0%`, `(0%, 50%]`, `(50%, 100%]` |
+| `host_overlap.tail_attribution.by_round_ratio` | Same per-call ratios, grouped with the attribution block |
+| `host_overlap.tail_attribution.by_workload[name].buckets[label]` | Count plus nearest-rank p50/p95 (and min/mean/max) of shared latencies in that bucket |
+| `host_overlap.tail_attribution.by_workload[name].high_vs_low` | p50/p95 deltas: high-overlap `(50%, 100%]` minus low-overlap `0%` |
+
+Empty buckets keep `count: 0` and null percentiles. If either the high-overlap
+or the `0%` bucket has no positive-duration samples, the deltas are null.
+A round whose calls all fall in one bucket is valid; it simply cannot support a
+high-versus-low comparison.
+
+The HTML report adds an **Overlap-Stratified Tail Attribution** table labeled as
+host-observed concurrency evidence. Interpret a higher high-overlap p95 than
+the `0%` bucket as a host-side interference fingerprint for that run, not as
+hardware isolation proof, device occupancy, or a kernel scheduling verdict.
+Older summaries that omit these fields still render; the new table appears only
+when `tail_attribution` is present. Attribution never changes pass criteria,
+never filters latency samples, and is recomputed on replay from the new windows.
+
 Nearest-rank p95, mean, minimum, maximum, counts and per-round ratios are recorded
 with all raw samples. CPU resources are not reserved; power state and other host workloads
 can affect the result. It is not a hardware throughput benchmark.
@@ -157,7 +188,9 @@ p95 and deadline-miss gates. A failed deadline gate stays failed on replay;
 an inclusive limit of 1 permits all observed misses. CI installs the adapter
 and always enables these tests.
 Unit tests also cover malformed scenarios, tampered artifacts, missing samples,
-timeouts and output preservation. No GPU hardware is needed.
+timeouts, output preservation, overlap-ratio buckets, zero-duration windows,
+single-bucket rounds, and HTML rendering of older summaries. No GPU hardware is
+needed.
 
 API references: [IREE Python bindings](https://iree.dev/reference/bindings/python/)
 and [CPU deployment](https://iree.dev/guides/deployment-configurations/cpu/).
